@@ -168,7 +168,7 @@ where
         let mut tx = self.pool.begin().await.map_err(PgError)?;
 
         for table in crate::WORKFLOW_CHILD_TABLES {
-            sqlx::query(&format!("DELETE FROM {table} WHERE instance_id = $1"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE instance_id = $1")))
                 .bind(instance_id)
                 .execute(&mut *tx)
                 .await

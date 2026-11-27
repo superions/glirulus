@@ -38,8 +38,8 @@ Macro consumers declare both `glirulus-core` and `glirulus-runtime` at the match
 version because generated code names both crates directly. Runtime reexports
 `#[task]`, `workflow!` and `BranchKey` when `macros` is enabled. See
 [glirulus-macros](../glirulus-macros/README.md) for the DSL and generated contracts.
-Stable cohort version: [1.0.0 on crates.io](https://crates.io/crates/glirulus-runtime/1.0.0). See the
-[versioned API documentation](https://docs.rs/glirulus-runtime/1.0.0/glirulus_runtime/).
+Stable cohort version: [2.0.0 on crates.io](https://crates.io/crates/glirulus-runtime/2.0.0). See the
+[versioned API documentation](https://docs.rs/glirulus-runtime/2.0.0/glirulus_runtime/).
 
 The generic runtime preserves existing snapshot codecs, definition/task hashes
 and continuation behavior. Business rules, authorization, application effects
