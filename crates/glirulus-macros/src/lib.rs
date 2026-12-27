@@ -62,6 +62,8 @@ mod workflow;
 /// - `retries = 3` — maximum retry count
 /// - `backoff = "100ms"` — initial retry delay
 /// - `backoff_multiplier = 2.0` — exponential multiplier (default: 2.0)
+/// - `max_delay = "30s"` — maximum retry backoff cap
+/// - `version = "v2"` — optional task schema version
 /// - `tags = "io"` — categorization tags (can be repeated)
 ///
 /// # Parameters
@@ -164,7 +166,7 @@ pub fn derive_branch_key(input: proc_macro::TokenStream) -> proc_macro::TokenStr
 ///
 /// # Returns
 ///
-/// A `Result<SerializableWorkflow<C, Input, ()>, WorkflowError>` expression.
+/// A `Result<SerializableWorkflow<C, Input, ()>, BuildErrors>` expression.
 #[proc_macro]
 pub fn workflow(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     match workflow::expand(input.into()) {

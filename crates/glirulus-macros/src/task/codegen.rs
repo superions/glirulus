@@ -105,16 +105,16 @@ fn gen_metadata_body(parsed: &ParsedTask) -> TokenStream {
     let attrs = &parsed.attrs;
 
     let display_name = attrs.display_name.as_ref().map(|s| {
-        quote! { display_name: Some(#s.to_string()), }
+        quote! { display_name: ::core::option::Option::Some(::std::string::ToString::to_string(#s)), }
     });
 
     let description = attrs.description.as_ref().map(|s| {
-        quote! { description: Some(#s.to_string()), }
+        quote! { description: ::core::option::Option::Some(::std::string::ToString::to_string(#s)), }
     });
 
     let timeout = attrs.timeout.as_ref().map(|d| {
         let dur = d.to_tokens();
-        quote! { timeout: Some(#dur), }
+        quote! { timeout: ::core::option::Option::Some(#dur), }
     });
 
     let retries = if let Some(max) = attrs.retries {
@@ -124,24 +124,35 @@ fn gen_metadata_body(parsed: &ParsedTask) -> TokenStream {
             .map(|d| d.to_tokens())
             .unwrap_or_else(|| quote! { ::std::time::Duration::from_secs(1) });
         let multiplier = attrs.backoff_multiplier.unwrap_or(2.0_f32);
+        let max_delay = match &attrs.max_delay {
+            Some(d) => {
+                let dur = d.to_tokens();
+                quote! { ::core::option::Option::Some(#dur) }
+            }
+            None => quote! { ::core::option::Option::None },
+        };
 
         Some(quote! {
-            retries: Some(::glirulus_core::task::RetryPolicy {
+            retries: ::core::option::Option::Some(::glirulus_core::task::RetryPolicy {
                 max_retries: #max,
                 initial_delay: #backoff,
                 backoff_multiplier: #multiplier,
-                max_delay: None,
+                max_delay: #max_delay,
             }),
         })
     } else {
         None
     };
 
+    let version = attrs.version.as_ref().map(|v| {
+        quote! { version: ::core::option::Option::Some(::std::string::ToString::to_string(#v)), }
+    });
+
     let tags = if attrs.tags.is_empty() {
         None
     } else {
         let tag_strs = &attrs.tags;
-        Some(quote! { tags: vec![#(#tag_strs.to_string()),*], })
+        Some(quote! { tags: ::std::vec![#(::std::string::ToString::to_string(#tag_strs)),*], })
     };
 
     let priority = attrs.priority.map(|p| {
@@ -155,9 +166,10 @@ fn gen_metadata_body(parsed: &ParsedTask) -> TokenStream {
             #description
             #timeout
             #retries
+            #version
             #tags
             #priority
-            ..::std::default::Default::default()
+            ..::core::default::Default::default()
         }
     }
 }
@@ -295,16 +307,14 @@ fn gen_core_task(parsed: &ParsedTask, name: &syn::Ident) -> TokenStream {
     });
 
     let fn_name = &parsed.fn_name;
-    let all_args = std::iter::once(&parsed.input_param)
-        .chain(parsed.inject_params.iter())
-        .map(|p| &p.ident);
+    let all_args = parsed.param_order.iter();
 
     let call_expr = match parsed.return_kind {
         ReturnKind::Fallible => quote! {
-            #fn_name(#(#all_args),*).await.map_err(::std::convert::Into::into)
+            #fn_name(#(#all_args),*).await.map_err(::core::convert::Into::into)
         },
         ReturnKind::Infallible => quote! {
-            Ok(#fn_name(#(#all_args),*).await)
+            ::core::result::Result::Ok(#fn_name(#(#all_args),*).await)
         },
     };
 
@@ -312,13 +322,17 @@ fn gen_core_task(parsed: &ParsedTask, name: &syn::Ident) -> TokenStream {
         impl ::glirulus_core::task::CoreTask for #name {
             type Input = #input_ty;
             type Output = #output_ty;
-            type Future = ::std::pin::Pin<
-                Box<dyn ::std::future::Future<Output = Result<#output_ty, ::glirulus_core::error::BoxError>> + Send>
+            type Future = ::core::pin::Pin<
+                ::std::boxed::Box<
+                    dyn ::core::future::Future<
+                        Output = ::core::result::Result<#output_ty, ::glirulus_core::error::BoxError>,
+                    > + ::core::marker::Send,
+                >,
             >;
 
             fn run(&self, #input_ident: #input_ty) -> Self::Future {
                 #(#clone_stmts)*
-                Box::pin(async move { #call_expr })
+                ::std::boxed::Box::pin(async move { #call_expr })
             }
         }
     }

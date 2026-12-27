@@ -52,8 +52,8 @@ mod lifecycle;
 pub mod validation;
 
 pub use backend::{
-    BackendError, PersistentBackend, SignalStore, SnapshotStore, TaskClaimStore, TaskResultStore,
-    TaskWakeupHint,
+    BackendError, CreateOutcome, PersistentBackend, SignalStore, SnapshotStore, TaskClaimStore,
+    TaskResultStore, TaskWakeupHint,
 };
 pub use glirulus_core::task_claim::FencedTaskClaim;
 pub use in_memory::InMemoryBackend;

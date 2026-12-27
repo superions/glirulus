@@ -1165,6 +1165,9 @@ impl WorkflowSnapshot {
         let completed_tasks = match &self.state {
             WorkflowSnapshotState::InProgress {
                 completed_tasks, ..
+            }
+            | WorkflowSnapshotState::Paused {
+                completed_tasks, ..
             } => completed_tasks.clone(),
             _ => CompletedTasks::default(),
         };

@@ -217,7 +217,7 @@ async fn save_task_result() {
         .save_task_result(
             "wf-1",
             &glirulus_core::TaskId::from("task-1"),
-            Bytes::from(r#""done""#),
+            Bytes::from(r#""done"#),
         )
         .await
         .unwrap();
@@ -225,7 +225,7 @@ async fn save_task_result() {
     let loaded = backend.load_snapshot("wf-1").await.unwrap();
     let result = loaded.get_task_result(&glirulus_core::TaskId::from("task-1"));
     assert!(result.is_some());
-    assert_eq!(result.unwrap().output, Bytes::from(r#""done""#));
+    assert_eq!(result.unwrap().output, Bytes::from(r#""done"#));
 }
 
 /// Canonical-history contract: new saves must leave `snapshots.data` NULL
@@ -837,7 +837,7 @@ async fn find_available_tasks_basic() {
     let (_c, backend) = setup().await;
 
     let mut snapshot =
-        WorkflowSnapshot::with_initial_input("wf-1", "hash-1".into(), Bytes::from(r#""input""#));
+        WorkflowSnapshot::with_initial_input("wf-1", "hash-1".into(), Bytes::from(r#""input"#));
     snapshot.update_position(ExecutionPosition::AtTask {
         task_id: glirulus_core::TaskId::from("task-1"),
     });
@@ -858,7 +858,7 @@ async fn find_available_tasks_skips_cancelled() {
 
     // Workflow 1: in-progress with pending cancel signal
     let mut snapshot1 =
-        WorkflowSnapshot::with_initial_input("wf-1", "hash-1".into(), Bytes::from(r#""input""#));
+        WorkflowSnapshot::with_initial_input("wf-1", "hash-1".into(), Bytes::from(r#""input"#));
     snapshot1.update_position(ExecutionPosition::AtTask {
         task_id: glirulus_core::TaskId::from("task-1"),
     });
@@ -870,7 +870,7 @@ async fn find_available_tasks_skips_cancelled() {
 
     // Workflow 2: in-progress, no signals
     let mut snapshot2 =
-        WorkflowSnapshot::with_initial_input("wf-2", "hash-1".into(), Bytes::from(r#""input""#));
+        WorkflowSnapshot::with_initial_input("wf-2", "hash-1".into(), Bytes::from(r#""input"#));
     snapshot2.update_position(ExecutionPosition::AtTask {
         task_id: glirulus_core::TaskId::from("task-2"),
     });
@@ -907,7 +907,7 @@ async fn find_available_tasks_filters_by_worker_tags() {
 
     // Task tagged ["gpu"]
     let mut snap1 =
-        WorkflowSnapshot::with_initial_input("wf-gpu", "h1".into(), Bytes::from(r#""1""#));
+        WorkflowSnapshot::with_initial_input("wf-gpu", "h1".into(), Bytes::from(r#""1"#));
     snap1.update_position(ExecutionPosition::AtTask {
         task_id: glirulus_core::TaskId::from("t1"),
     });
@@ -916,7 +916,7 @@ async fn find_available_tasks_filters_by_worker_tags() {
 
     // Task tagged ["cpu"]
     let mut snap2 =
-        WorkflowSnapshot::with_initial_input("wf-cpu", "h1".into(), Bytes::from(r#""2""#));
+        WorkflowSnapshot::with_initial_input("wf-cpu", "h1".into(), Bytes::from(r#""2"#));
     snap2.update_position(ExecutionPosition::AtTask {
         task_id: glirulus_core::TaskId::from("t2"),
     });
@@ -937,7 +937,7 @@ async fn find_available_tasks_untagged_worker_accepts_all() {
     let (_c, backend) = setup().await;
 
     let mut snap1 =
-        WorkflowSnapshot::with_initial_input("wf-tagged", "h1".into(), Bytes::from(r#""1""#));
+        WorkflowSnapshot::with_initial_input("wf-tagged", "h1".into(), Bytes::from(r#""1"#));
     snap1.update_position(ExecutionPosition::AtTask {
         task_id: glirulus_core::TaskId::from("t1"),
     });
@@ -945,7 +945,7 @@ async fn find_available_tasks_untagged_worker_accepts_all() {
     backend.save_snapshot(&mut snap1).await.unwrap();
 
     let mut snap2 =
-        WorkflowSnapshot::with_initial_input("wf-plain", "h1".into(), Bytes::from(r#""2""#));
+        WorkflowSnapshot::with_initial_input("wf-plain", "h1".into(), Bytes::from(r#""2"#));
     snap2.update_position(ExecutionPosition::AtTask {
         task_id: glirulus_core::TaskId::from("t2"),
     });
@@ -965,7 +965,7 @@ async fn find_available_tasks_untagged_tasks_accepted_by_tagged_worker() {
 
     // Untagged task
     let mut snap =
-        WorkflowSnapshot::with_initial_input("wf-plain", "h1".into(), Bytes::from(r#""1""#));
+        WorkflowSnapshot::with_initial_input("wf-plain", "h1".into(), Bytes::from(r#""1"#));
     snap.update_position(ExecutionPosition::AtTask {
         task_id: glirulus_core::TaskId::from("t1"),
     });
@@ -986,7 +986,7 @@ async fn find_available_tasks_multi_tag_subset() {
 
     // Task requiring ["gpu", "cuda"]
     let mut snap1 =
-        WorkflowSnapshot::with_initial_input("wf-multi", "h1".into(), Bytes::from(r#""1""#));
+        WorkflowSnapshot::with_initial_input("wf-multi", "h1".into(), Bytes::from(r#""1"#));
     snap1.update_position(ExecutionPosition::AtTask {
         task_id: glirulus_core::TaskId::from("t1"),
     });
@@ -995,7 +995,7 @@ async fn find_available_tasks_multi_tag_subset() {
 
     // Task requiring only ["gpu"]
     let mut snap2 =
-        WorkflowSnapshot::with_initial_input("wf-single", "h1".into(), Bytes::from(r#""2""#));
+        WorkflowSnapshot::with_initial_input("wf-single", "h1".into(), Bytes::from(r#""2"#));
     snap2.update_position(ExecutionPosition::AtTask {
         task_id: glirulus_core::TaskId::from("t2"),
     });
@@ -1028,7 +1028,7 @@ async fn find_available_tasks_tags_persist_through_save_load() {
     let (_c, backend) = setup().await;
 
     let mut snap =
-        WorkflowSnapshot::with_initial_input("wf-persist", "h1".into(), Bytes::from(r#""1""#));
+        WorkflowSnapshot::with_initial_input("wf-persist", "h1".into(), Bytes::from(r#""1"#));
     snap.update_position(ExecutionPosition::AtTask {
         task_id: glirulus_core::TaskId::from("t1"),
     });
@@ -1049,7 +1049,7 @@ async fn find_available_tasks_disjoint_tags_no_match() {
 
     // Task tagged ["cpu"]
     let mut snap =
-        WorkflowSnapshot::with_initial_input("wf-cpu", "h1".into(), Bytes::from(r#""1""#));
+        WorkflowSnapshot::with_initial_input("wf-cpu", "h1".into(), Bytes::from(r#""1"#));
     snap.update_position(ExecutionPosition::AtTask {
         task_id: glirulus_core::TaskId::from("t1"),
     });
@@ -1072,7 +1072,7 @@ async fn load_task_result_in_progress() {
     let mut snapshot = WorkflowSnapshot::new("wf-1", "hash-1".into());
     snapshot.mark_task_completed(
         glirulus_core::TaskId::from("task-1"),
-        Bytes::from(r#""out1""#),
+        Bytes::from(r#""out1"#),
     );
     backend.save_snapshot(&mut snapshot).await.unwrap();
 
@@ -1080,7 +1080,7 @@ async fn load_task_result_in_progress() {
         .load_task_result("wf-1", &glirulus_core::TaskId::from("task-1"))
         .await
         .unwrap();
-    assert_eq!(result, Some(Bytes::from(r#""out1""#)));
+    assert_eq!(result, Some(Bytes::from(r#""out1"#)));
 }
 
 #[tokio::test]
@@ -1113,12 +1113,12 @@ async fn load_task_result_after_completion() {
     let mut snapshot = WorkflowSnapshot::new("wf-1", "hash-1".into());
     snapshot.mark_task_completed(
         glirulus_core::TaskId::from("task-1"),
-        Bytes::from(r#""out1""#),
+        Bytes::from(r#""out1"#),
     );
     backend.save_snapshot(&mut snapshot).await.unwrap();
 
     // Complete the workflow
-    snapshot.mark_completed(Bytes::from(r#""final""#));
+    snapshot.mark_completed(Bytes::from(r#""final"#));
     backend.save_snapshot(&mut snapshot).await.unwrap();
 
     // Task result should still be accessible from history
@@ -1126,7 +1126,7 @@ async fn load_task_result_after_completion() {
         .load_task_result("wf-1", &glirulus_core::TaskId::from("task-1"))
         .await
         .unwrap();
-    assert_eq!(result, Some(Bytes::from(r#""out1""#)));
+    assert_eq!(result, Some(Bytes::from(r#""out1"#)));
 }
 
 // ─── Minimum Postgres version ────────────────────────────────────────────────
@@ -1936,4 +1936,317 @@ async fn migration_011_and_fenced_claim_rejects_stalled_worker() {
         final_snap.final_output_bytes().as_deref(),
         Some(br#"winner"#.as_slice())
     );
+}
+
+#[tokio::test]
+async fn glir04_unpause_preserves_outputs_and_restores_columns() {
+    let (_c, backend, pool) = setup_with_pool(DEFAULT_PG_VERSION).await;
+    let t1 = glirulus_core::TaskId::from("step1");
+    let t2 = glirulus_core::TaskId::from("step2");
+    let mut snap = WorkflowSnapshot::with_initial_input(
+        "wf-unpause",
+        "hash-u".into(),
+        Bytes::from_static(b"1"),
+    );
+    snap.mark_task_completed(t1, Bytes::from_static(br#"out1"#));
+    snap.update_position(ExecutionPosition::AtTask { task_id: t2 });
+    snap.task_priority = Some(1);
+    snap.task_tags = vec!["gpu".into()];
+    backend.save_snapshot(&mut snap).await.unwrap();
+
+    backend
+        .store_signal(
+            "wf-unpause",
+            SignalKind::Pause,
+            SignalRequest::new(Some("hold".into()), None),
+        )
+        .await
+        .unwrap();
+    assert!(backend.check_and_pause("wf-unpause").await.unwrap());
+
+    // Stale columns cleared while paused
+    let (paused_tid, paused_tags): (Option<Vec<u8>>, Vec<String>) = sqlx::query_as(
+        "SELECT current_task_id, task_tags FROM sayiir_workflow_snapshots WHERE instance_id = $1",
+    )
+    .bind("wf-unpause")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(paused_tid.is_none());
+    assert!(paused_tags.is_empty());
+
+    // Unpause must preserve completed task output in the returned snapshot AND restore priority/tags.
+    let unpaused = backend.unpause("wf-unpause").await.unwrap();
+    assert_eq!(
+        unpaused.get_task_result_bytes(&t1).as_deref(),
+        Some(br#"out1"#.as_slice())
+    );
+    let (restored_prio, restored_tags): (i16, Vec<String>) = sqlx::query_as(
+        "SELECT task_priority, task_tags FROM sayiir_workflow_snapshots WHERE instance_id = $1",
+    )
+    .bind("wf-unpause")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(restored_prio, 1);
+    assert_eq!(restored_tags, vec!["gpu".to_string()]);
+}
+
+#[tokio::test]
+async fn glir04_cancel_idle_delay_signal_and_paused_workflows_settles_on_poll() {
+    let (_c, backend) = setup().await;
+    let hash = glirulus_core::DefinitionHash::from("hash-cancel-settle");
+
+    // 1. Queued AtTask
+    let mut s_task =
+        WorkflowSnapshot::with_initial_input("wf-c-task", hash, Bytes::from_static(b"1"));
+    s_task.update_position(ExecutionPosition::AtTask {
+        task_id: "t1".into(),
+    });
+    backend.save_snapshot(&mut s_task).await.unwrap();
+
+    // 2. Parked AtDelay
+    let mut s_delay =
+        WorkflowSnapshot::with_initial_input("wf-c-delay", hash, Bytes::from_static(b"1"));
+    s_delay.update_position(ExecutionPosition::AtDelay {
+        delay_id: "d1".into(),
+        entered_at: chrono::Utc::now(),
+        wake_at: chrono::Utc::now() + Duration::hours(1),
+        next_task_id: Some("t2".into()),
+    });
+    backend.save_snapshot(&mut s_delay).await.unwrap();
+
+    // 3. Parked AtSignal
+    seed_snapshot_at_signal(&backend, "wf-c-sig", "sig1".into(), "go", None).await;
+
+    // 4. Paused workflow (with completed task output preserved!)
+    let mut s_paused =
+        WorkflowSnapshot::with_initial_input("wf-c-paused", hash, Bytes::from_static(b"1"));
+    s_paused.mark_task_completed("done1".into(), Bytes::from_static(b"42"));
+    s_paused.update_position(ExecutionPosition::AtTask {
+        task_id: "t2".into(),
+    });
+    backend.save_snapshot(&mut s_paused).await.unwrap();
+    backend
+        .store_signal(
+            "wf-c-paused",
+            SignalKind::Pause,
+            SignalRequest::new(None, None),
+        )
+        .await
+        .unwrap();
+    assert!(backend.check_and_pause("wf-c-paused").await.unwrap());
+
+    for id in ["wf-c-task", "wf-c-delay", "wf-c-sig", "wf-c-paused"] {
+        backend
+            .store_signal(
+                id,
+                SignalKind::Cancel,
+                SignalRequest::new(Some("stop".into()), None),
+            )
+            .await
+            .unwrap();
+    }
+
+    // One worker poll cycle settles all 4 unclaimed control signals!
+    let _ = backend
+        .find_available_tasks("worker-1", 10, Duration::seconds(60), &[])
+        .await
+        .unwrap();
+
+    for id in ["wf-c-task", "wf-c-delay", "wf-c-sig", "wf-c-paused"] {
+        let snap = backend.load_snapshot(id).await.unwrap();
+        assert!(
+            snap.state.is_cancelled(),
+            "expected {id} to be Cancelled, got {snap:?}"
+        );
+    }
+    let paused_cancelled = backend.load_snapshot("wf-c-paused").await.unwrap();
+    assert_eq!(
+        paused_cancelled
+            .get_task_result_bytes(&"done1".into())
+            .as_deref(),
+        Some(b"42".as_slice())
+    );
+}
+
+#[tokio::test]
+async fn glir04_concurrent_conflict_policy_fail_admits_exactly_one() {
+    use glirulus_core::snapshot::TaskHint;
+    use glirulus_core::workflow::ConflictPolicy;
+    use glirulus_persistence::{PrepareRunOutcome, RunConflict, prepare_run};
+    use std::sync::Arc;
+
+    let (_c, backend) = setup().await;
+    let backend = Arc::new(backend);
+    let hash = glirulus_core::DefinitionHash::from("hash-atomic");
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let b = Arc::clone(&backend);
+        handles.push(tokio::spawn(async move {
+            prepare_run(
+                "wf-race-atomic",
+                hash,
+                Bytes::from_static(b"1"),
+                TaskHint::new("t1", None, &[]),
+                b.as_ref(),
+                ConflictPolicy::Fail,
+            )
+            .await
+        }));
+    }
+
+    let mut created = 0usize;
+    let mut rejected = 0usize;
+    for h in handles {
+        match h.await.unwrap() {
+            Ok(PrepareRunOutcome::Fresh(_)) => created += 1,
+            Err(RunConflict::AlreadyExists(_)) => rejected += 1,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    assert_eq!(created, 1);
+    assert_eq!(rejected, 7);
+}
+
+#[tokio::test]
+async fn glir04_correlated_event_id_beats_uncorrelated_and_expired_leaves_no_orphan() {
+    use glirulus_postgres::{WaitArbitrator, WaitFuture, WaitResolution};
+    use std::sync::Arc;
+
+    let fixed_accepted_at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    struct ExactEventArbitrator {
+        mode: String,
+        accepted_at: chrono::DateTime<chrono::Utc>,
+    }
+    impl WaitArbitrator for ExactEventArbitrator {
+        fn resolve<'a>(
+            &'a self,
+            _connection: &'a mut sqlx::PgConnection,
+            _instance_id: &'a str,
+            _signal_name: &'a str,
+            _observed_deadline: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> WaitFuture<'a> {
+            let mode = self.mode.clone();
+            let accepted_at = self.accepted_at;
+            Box::pin(async move {
+                if mode == "accept" {
+                    Ok(WaitResolution::Accepted {
+                        event_id: "22222222-2222-4222-8222-222222222222".into(),
+                        accepted_at,
+                        payload: Bytes::from_static(br#"correlated"#),
+                    })
+                } else {
+                    Ok(WaitResolution::Expired)
+                }
+            })
+        }
+    }
+
+    let (_c, backend, pool) = setup_with_pool(DEFAULT_PG_VERSION).await;
+    let sig_id = glirulus_core::TaskId::from("sig-corr");
+    let next_id = glirulus_core::TaskId::from("after-corr");
+
+    seed_snapshot_at_signal(&backend, "wf-corr-prec", sig_id, "go", Some(next_id)).await;
+    seed_snapshot_at_signal(&backend, "wf-corr-exp", sig_id, "go", Some(next_id)).await;
+
+    // 1. Earlier uncorrelated event buffered while parked before correlated acceptance
+    sqlx::query(
+        "INSERT INTO sayiir_workflow_events (instance_id, signal_name, payload) VALUES ($1, $2, $3)",
+    )
+    .bind("wf-corr-prec")
+    .bind("go")
+    .bind(br#"earlier_uncorrelated"#.as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    backend.set_wait_arbitrator(Arc::new(ExactEventArbitrator {
+        mode: "accept".into(),
+        accepted_at: fixed_accepted_at,
+    }));
+
+    let mut tx = pool.begin().await.unwrap();
+    let _ = backend
+        .send_correlated_event_in(
+            &mut tx,
+            "wf-corr-prec",
+            "go",
+            "22222222-2222-4222-8222-222222222222",
+            fixed_accepted_at,
+            Bytes::from_static(br#"correlated"#),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let snap = backend.load_snapshot("wf-corr-prec").await.unwrap();
+    assert_eq!(
+        snap.get_task_result_bytes(&sig_id).as_deref(),
+        Some(br#"correlated"#.as_slice()),
+        "correlated event_id must take precedence over earlier uncorrelated FIFO row"
+    );
+
+    // 2. Expired resolution must NOT insert an orphan event row
+    backend.set_wait_arbitrator(Arc::new(ExactEventArbitrator {
+        mode: "expire".into(),
+        accepted_at: fixed_accepted_at,
+    }));
+    let mut tx = pool.begin().await.unwrap();
+    let inserted = backend
+        .send_correlated_event_in(
+            &mut tx,
+            "wf-corr-exp",
+            "go",
+            "33333333-3333-4333-8333-333333333333",
+            chrono::Utc::now(),
+            Bytes::from_static(br#"orphan"#),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(!inserted);
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sayiir_workflow_events WHERE instance_id = $1")
+            .bind("wf-corr-exp")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0, "Expired resolution must not leave orphan events");
+    assert!(
+        backend
+            .load_snapshot("wf-corr-exp")
+            .await
+            .unwrap()
+            .state
+            .is_failed()
+    );
+}
+
+#[tokio::test]
+async fn glir04_find_hinted_task_respects_eligible_definitions() {
+    use glirulus_persistence::TaskWakeupHint;
+
+    let (_c, backend) = setup().await;
+    let tid = glirulus_core::TaskId::from("t1");
+    let def_a = glirulus_core::DefinitionHash::from("def-a");
+    let def_b = glirulus_core::DefinitionHash::from("def-b");
+
+    let mut snap =
+        WorkflowSnapshot::with_initial_input("wf-elig-hint", def_a, Bytes::from_static(b"1"));
+    snap.update_position(ExecutionPosition::AtTask { task_id: tid });
+    backend.save_snapshot(&mut snap).await.unwrap();
+
+    backend.set_eligible_definitions(vec![def_b]);
+    let hint = TaskWakeupHint {
+        instance_id: "wf-elig-hint".into(),
+        task_id: *tid.as_bytes(),
+        definition_hash: *def_a.as_bytes(),
+        tags: vec![],
+    };
+    assert!(backend.find_hinted_task(&hint).await.unwrap().is_none());
+
+    backend.set_eligible_definitions(vec![def_a]);
+    assert!(backend.find_hinted_task(&hint).await.unwrap().is_some());
 }

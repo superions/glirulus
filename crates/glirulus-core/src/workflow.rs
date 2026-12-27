@@ -801,6 +801,32 @@ mod tests {
     }
 
     #[test]
+    fn test_with_metadata_propagates_priority_and_tags() {
+        let ctx = super::WorkflowContext::new(
+            "meta-wf",
+            std::sync::Arc::new(DummyCodec),
+            std::sync::Arc::new(()),
+        );
+        let wf = WorkflowBuilder::new(ctx)
+            .with_registry()
+            .then("step1", |x: u32| async move { Ok(x + 1) })
+            .with_metadata(crate::task::TaskMetadata {
+                priority: Some(crate::priority::Priority::High),
+                tags: vec!["gpu".into(), "eu".into()],
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        match wf.workflow().continuation() {
+            super::WorkflowContinuation::Task { priority, tags, .. } => {
+                assert_eq!(*priority, Some(crate::priority::Priority::High.as_u8()));
+                assert_eq!(tags, &vec!["gpu".to_string(), "eu".to_string()]);
+            }
+            _ => panic!("expected Task"),
+        }
+    }
+
+    #[test]
     fn test_workflow_with_metadata() {
         use crate::context::WorkflowContext;
         use crate::workflow::Workflow;

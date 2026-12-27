@@ -4,14 +4,14 @@
 //! in-flight workflow, PK on `instance_id`. Off the snapshot row so
 //! `find_available_tasks`' `FOR UPDATE OF s SKIP LOCKED` doesn't
 //! lock-fight with claim/release. Acquisition is gated by a
-//! fast-fail `pg_try_advisory_xact_lock(hashtextextended(instance_id, 0))`
+//! fast-fail `pg_try_advisory_xact_lock(hashtextextended(instance_id, 0x474c4952))`
 //! so racing workers short-circuit without blocking on a row lock.
 
 use chrono::{Duration, Utc};
 use glirulus_core::codec;
 use glirulus_core::snapshot::{ExecutionPosition, WorkflowSnapshot, WorkflowSnapshotState};
 use glirulus_core::task_claim::{AvailableTask, FencedTaskClaim, TaskClaim};
-use glirulus_persistence::{BackendError, SnapshotStore, TaskClaimStore};
+use glirulus_persistence::{BackendError, TaskClaimStore};
 use sqlx::Row;
 
 use crate::backend::PostgresBackend;
@@ -107,7 +107,7 @@ where
                   AND NOT EXISTS (
                       SELECT 1 FROM sayiir_workflow_signals sig
                       WHERE sig.instance_id = probe.instance_id
-                        AND sig.kind IN ('cancel', 'pause')
+                        AND sig.kind IN ('Cancel', 'Pause')
                   )
                 ON CONFLICT (instance_id) DO UPDATE
                     SET task_id    = EXCLUDED.task_id,
@@ -301,6 +301,7 @@ where
         aging_interval: Duration,
         worker_tags: &[String],
     ) -> Result<Vec<AvailableTask>, BackendError> {
+        self.settle_pending_control_signals(limit).await?;
         self.advance_ready_signal_waits(limit).await?;
         if limit == 0 {
             return Ok(Vec::new());
@@ -365,7 +366,7 @@ where
                  WHERE s.status = 'InProgress'
                  FOR UPDATE OF s SKIP LOCKED
              )
-             SELECT l.instance_id, h.data, l.trace_parent, l.task_priority, l.updated_at
+             SELECT l.instance_id, l.history_version, h.data, l.trace_parent, l.task_priority, l.updated_at
              FROM locked l
              JOIN sayiir_workflow_snapshot_history h
                ON h.instance_id = l.instance_id AND h.version = l.history_version"
@@ -384,23 +385,24 @@ where
         }
         let rows = q.fetch_all(&self.pool).await.map_err(PgError)?;
 
-        let mut decoded: Vec<(WorkflowSnapshot, i16, chrono::DateTime<Utc>)> =
+        let mut decoded: Vec<(WorkflowSnapshot, i64, i16, chrono::DateTime<Utc>)> =
             Vec::with_capacity(rows.len());
         for row in &rows {
             let raw: &[u8] = row.try_get("data").map_err(PgError)?;
             let mut snapshot = self.decode(raw)?;
             snapshot.trace_parent = row.try_get("trace_parent").map_err(PgError)?;
+            let history_version: i64 = row.try_get("history_version").map_err(PgError)?;
             let priority: i16 = row.try_get("task_priority").map_err(PgError)?;
             let updated_at: chrono::DateTime<Utc> = row.try_get("updated_at").map_err(PgError)?;
-            decoded.push((snapshot, priority, updated_at));
+            decoded.push((snapshot, history_version, priority, updated_at));
         }
         let instance_id_strs: Vec<&str> = decoded
             .iter()
-            .map(|(s, _, _)| s.instance_id.as_ref())
+            .map(|(s, _, _, _)| s.instance_id.as_ref())
             .collect();
         let mut outputs_by_instance =
             crate::history::fetch_task_outputs_batched(&self.pool, &instance_id_strs).await?;
-        for (snapshot, _, _) in &mut decoded {
+        for (snapshot, _, _, _) in &mut decoded {
             if let Some(outputs) = outputs_by_instance.remove(snapshot.instance_id.as_ref()) {
                 snapshot.hydrate_task_outputs(outputs);
             }
@@ -409,31 +411,29 @@ where
         let now = Utc::now();
         let mut available: Vec<(bool, f64, chrono::DateTime<Utc>, AvailableTask)> =
             Vec::with_capacity(decoded.len());
-        for (mut snapshot, priority, updated_at) in decoded {
+        for (mut snapshot, observed_version, priority, updated_at) in decoded {
             let task_id_to_dispatch: glirulus_core::TaskId = match &snapshot.state {
                 WorkflowSnapshotState::InProgress {
-                    position:
-                        ExecutionPosition::AtDelay {
-                            wake_at,
-                            next_task_id,
-                            delay_id,
-                            ..
-                        },
+                    position: ExecutionPosition::AtDelay { wake_at, .. },
                     ..
                 } if now >= *wake_at => {
-                    let next_id_opt = *next_task_id;
-                    let delay_id_owned = *delay_id;
-                    if let Some(next_id) = next_id_opt {
-                        snapshot.update_position(ExecutionPosition::AtTask { task_id: next_id });
-                        self.save_snapshot(&mut snapshot).await?;
-                        next_id
-                    } else {
-                        let output = snapshot
-                            .get_task_result_bytes(&delay_id_owned)
-                            .unwrap_or_default();
-                        snapshot.mark_completed(output);
-                        self.save_snapshot(&mut snapshot).await?;
-                        continue;
+                    match self
+                        .advance_expired_delay_tx(snapshot.instance_id.as_ref(), observed_version)
+                        .await
+                    {
+                        Ok(Some((advanced_snapshot, next_id))) => {
+                            snapshot = advanced_snapshot;
+                            next_id
+                        }
+                        Ok(None) => continue,
+                        Err(err) => {
+                            tracing::warn!(
+                                instance_id = %snapshot.instance_id,
+                                error = %err,
+                                "skipping expired delay advancement after error",
+                            );
+                            continue;
+                        }
                     }
                 }
                 WorkflowSnapshotState::InProgress {
@@ -524,11 +524,18 @@ where
              WHERE s.instance_id = $1
                AND s.current_task_id = $2
                AND s.status = 'InProgress'
+               AND ($3::bytea[] IS NULL OR s.definition_hash = ANY($3))
                AND {ELIGIBILITY_PREDICATE}"
         );
+        let eligible = self
+            .eligible_definitions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let row = sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(&hint.instance_id)
             .bind(hint.task_id.as_slice())
+            .bind(eligible)
             .fetch_optional(&self.pool)
             .await
             .map_err(PgError)?;
@@ -581,6 +588,76 @@ where
         }
 
         Ok(build_available_task(snapshot, hint_task_id))
+    }
+}
+
+impl<C: codec::SnapshotCodec> PostgresBackend<C> {
+    /// Transactionally advance an expired `AtDelay` workflow under
+    /// `FOR UPDATE SKIP LOCKED` with an exact `history_version` guard so a
+    /// concurrent cancel/pause or rival poller cannot rewind state.
+    async fn advance_expired_delay_tx(
+        &self,
+        instance_id: &str,
+        expected_version: i64,
+    ) -> Result<Option<(WorkflowSnapshot, glirulus_core::TaskId)>, BackendError> {
+        let mut tx = self.pool.begin().await.map_err(PgError)?;
+        let Some((mut snapshot, locked_version)) = self
+            .lock_snapshot_for_mutation_skip_locked(&mut tx, instance_id)
+            .await?
+        else {
+            tx.rollback().await.map_err(PgError)?;
+            return Ok(None);
+        };
+        if locked_version != expected_version {
+            tx.rollback().await.map_err(PgError)?;
+            return Ok(None);
+        }
+        let has_pending_control: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM sayiir_workflow_signals
+                 WHERE instance_id = $1 AND kind IN ('Cancel', 'Pause')
+             )",
+        )
+        .bind(instance_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PgError)?;
+        if has_pending_control {
+            tx.rollback().await.map_err(PgError)?;
+            return Ok(None);
+        }
+        let (delay_id, next_task_id) = match &snapshot.state {
+            WorkflowSnapshotState::InProgress {
+                position:
+                    ExecutionPosition::AtDelay {
+                        wake_at,
+                        delay_id,
+                        next_task_id,
+                        ..
+                    },
+                ..
+            } if Utc::now() >= *wake_at => (*delay_id, *next_task_id),
+            _ => {
+                tx.rollback().await.map_err(PgError)?;
+                return Ok(None);
+            }
+        };
+        if let Some(next_id) = next_task_id {
+            snapshot.update_position(ExecutionPosition::AtTask { task_id: next_id });
+            self.save_snapshot_mode(&mut snapshot, false, false, Some(&mut tx))
+                .await?;
+            tx.commit().await.map_err(PgError)?;
+            Ok(Some((snapshot, next_id)))
+        } else {
+            let output = snapshot
+                .get_task_result_bytes(&delay_id)
+                .unwrap_or_default();
+            snapshot.mark_completed(output);
+            self.save_snapshot_mode(&mut snapshot, false, false, Some(&mut tx))
+                .await?;
+            tx.commit().await.map_err(PgError)?;
+            Ok(None)
+        }
     }
 }
 

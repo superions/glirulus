@@ -37,6 +37,14 @@ pub struct TaskAttrs {
     #[darling(default)]
     pub backoff_multiplier: Option<f32>,
 
+    /// Maximum delay cap between retries, e.g. `"30s"`.
+    #[darling(default)]
+    pub max_delay: Option<DurationLit>,
+
+    /// Optional schema version tag for this task.
+    #[darling(default)]
+    pub version: Option<String>,
+
     /// Categorization tags.
     #[darling(default, multiple)]
     pub tags: Vec<String>,
@@ -72,6 +80,8 @@ pub struct ParsedTask {
     pub vis: syn::Visibility,
     pub input_param: Param,
     pub inject_params: Vec<Param>,
+    /// All parameter identifiers in their declared source order.
+    pub param_order: Vec<syn::Ident>,
     pub output_type: Box<Type>,
     pub return_kind: ReturnKind,
     pub original_fn: ItemFn,
@@ -103,6 +113,7 @@ impl ParsedTask {
         // Classify parameters
         let mut input_param: Option<Param> = None;
         let mut inject_params: Vec<Param> = Vec::new();
+        let mut param_order: Vec<syn::Ident> = Vec::new();
 
         for arg in &mut item_fn.sig.inputs {
             let FnArg::Typed(pat_type) = arg else {
@@ -114,6 +125,7 @@ impl ParsedTask {
             strip_inject_attr(pat_type);
 
             let ident = extract_ident(&pat_type.pat)?;
+            param_order.push(ident.clone());
             let param = Param {
                 ident,
                 ty: pat_type.ty.clone(),
@@ -163,6 +175,7 @@ impl ParsedTask {
             vis,
             input_param,
             inject_params,
+            param_order,
             output_type,
             return_kind,
             original_fn: item_fn,

@@ -657,13 +657,17 @@ impl<C, Input, Output, M> WorkflowBuilder<C, Input, Output, M, WorkflowContinuat
             let timeout = metadata.timeout;
             let retry_policy = metadata.retries.clone();
             let version = metadata.version.clone();
+            let priority = metadata.priority.map(crate::priority::Priority::as_u8);
+            let tags = metadata.tags.clone();
             self.registry.set_metadata(id, metadata);
-            // Also update the timeout, retry policy, and version on the continuation node
-            // so they're available for direct execution (not just the serializable roundtrip path).
+            // Also propagate timeout, retry policy, version, priority, and tags onto the
+            // continuation node so direct execution and pooled dispatch observe them.
             let tid = crate::TaskId::from(id);
             self.continuation.set_task_timeout(&tid, timeout);
             self.continuation.set_task_retry_policy(&tid, retry_policy);
             self.continuation.set_task_version(&tid, version);
+            self.continuation.set_task_priority(&tid, priority);
+            self.continuation.set_task_tags(&tid, tags);
         }
         self
     }

@@ -2,7 +2,7 @@
 
 use glirulus_core::codec;
 use glirulus_core::snapshot::{SnapshotStatus, WorkflowSnapshot};
-use glirulus_persistence::{BackendError, SnapshotStore};
+use glirulus_persistence::{BackendError, CreateOutcome, SnapshotStore};
 use sqlx::Row;
 
 use crate::backend::PostgresBackend;
@@ -63,6 +63,14 @@ where
         claim: &FencedTaskClaim,
     ) -> Result<(), BackendError> {
         self.save_task_result_with_retry(instance_id, task_id, output, Some(claim))
+            .await
+    }
+
+    async fn create_snapshot_if_absent_outcome(
+        &self,
+        snapshot: &mut WorkflowSnapshot,
+    ) -> Result<CreateOutcome, BackendError> {
+        self.create_snapshot_if_absent_outcome_inner(snapshot, None)
             .await
     }
 
@@ -156,6 +164,154 @@ where
 
 // Explicit retry appends a checkpoint, retaining all prior history/results.
 impl<C: codec::SnapshotCodec> PostgresBackend<C> {
+    /// Atomically admit a snapshot inside a caller's open PostgreSQL transaction,
+    /// returning whether it was newly created or already existed (with its
+    /// existing definition hash and status).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if snapshot validation, serialization, or the PostgreSQL query fails.
+    pub async fn create_snapshot_if_absent_outcome_in(
+        &self,
+        snapshot: &mut WorkflowSnapshot,
+        connection: &mut sqlx::PgConnection,
+    ) -> Result<CreateOutcome, BackendError> {
+        self.create_snapshot_if_absent_outcome_inner(snapshot, Some(connection))
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn create_snapshot_if_absent_outcome_inner(
+        &self,
+        snapshot: &mut WorkflowSnapshot,
+        connection: Option<&mut sqlx::PgConnection>,
+    ) -> Result<CreateOutcome, BackendError> {
+        glirulus_core::validate_instance_id(snapshot.instance_id.as_ref())
+            .map_err(|e| BackendError::Backend(e.to_string()))?;
+        glirulus_core::validation::validate_task_tags(&snapshot.task_tags)
+            .map_err(BackendError::Backend)?;
+        let (data, data_hash) = self.encode_blob_preserving(snapshot)?;
+        let status = snapshot.state.as_ref();
+        let task_id_bytes: Option<[u8; 32]> = snapshot.current_task_id().map(|t| *t.as_bytes());
+        let task_id: Option<&[u8]> = task_id_bytes.as_ref().map(<[u8; 32]>::as_slice);
+        let task_count = snapshot.completed_task_count();
+        let error = snapshot.error_message().map(ToString::to_string);
+        let terminal = snapshot.state.is_terminal();
+        let pos_kind = snapshot.position_kind();
+        let wake_at = match &snapshot.state {
+            glirulus_core::snapshot::WorkflowSnapshotState::InProgress {
+                position: glirulus_core::snapshot::ExecutionPosition::AtSignal { wake_at, .. },
+                ..
+            } => *wake_at,
+            _ => snapshot.delay_wake_at(),
+        };
+        let signal_name = match &snapshot.state {
+            glirulus_core::snapshot::WorkflowSnapshotState::InProgress {
+                position: glirulus_core::snapshot::ExecutionPosition::AtSignal { signal_name, .. },
+                ..
+            } => Some(signal_name.as_str()),
+            _ => None,
+        };
+        let task_priority = i16::from(snapshot.current_task_priority());
+        let task_tags = snapshot.current_task_tags();
+        let notify_payload = build_task_ready_payload(snapshot);
+
+        let query = "
+            WITH snap AS (
+                INSERT INTO sayiir_workflow_snapshots
+                    (instance_id, status, definition_hash, current_task_id,
+                     completed_task_count, error, position_kind, delay_wake_at,
+                     trace_parent, task_priority, task_tags, signal_name, data_hash,
+                     completed_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12, $17, $13,
+                        CASE WHEN $7 THEN now() ELSE NULL END, now())
+                ON CONFLICT (instance_id) DO NOTHING
+                RETURNING history_version
+            ),
+            hist AS (
+                INSERT INTO sayiir_workflow_snapshot_history
+                    (instance_id, version, status, current_task_id, data, data_hash)
+                SELECT $1, snap.history_version, $2, $4, $14, $13
+                FROM snap
+                RETURNING 1
+            ),
+            task_active AS (
+                INSERT INTO sayiir_workflow_tasks (instance_id, task_id, status, started_at)
+                SELECT $1, $4, 'active', now()
+                WHERE $4 IS NOT NULL AND NOT $7 AND EXISTS (SELECT 1 FROM snap)
+                ON CONFLICT (instance_id, task_id) DO NOTHING
+                RETURNING 1
+            ),
+            existing AS (
+                SELECT definition_hash, status
+                FROM sayiir_workflow_snapshots
+                WHERE instance_id = $1 AND NOT EXISTS (SELECT 1 FROM snap)
+            )
+            SELECT
+                EXISTS (SELECT 1 FROM snap) AS created,
+                (SELECT definition_hash FROM existing) AS existing_hash,
+                (SELECT status FROM existing) AS existing_status,
+                CASE
+                    WHEN EXISTS (SELECT 1 FROM snap) AND $16 IS NOT NULL
+                    THEN pg_notify($15, $16)
+                END
+        ";
+
+        let q = sqlx::query(query)
+            .bind(&*snapshot.instance_id) // $1
+            .bind(status) // $2
+            .bind(snapshot.definition_hash.as_bytes().as_slice()) // $3
+            .bind(task_id) // $4
+            .bind(task_count) // $5
+            .bind(&error) // $6
+            .bind(terminal) // $7
+            .bind(pos_kind) // $8
+            .bind(wake_at) // $9
+            .bind(snapshot.trace_parent.as_deref()) // $10
+            .bind(task_priority) // $11
+            .bind(task_tags) // $12
+            .bind(data_hash.as_slice()) // $13
+            .bind(&data) // $14
+            .bind(TASK_READY_CHANNEL) // $15
+            .bind(notify_payload.as_deref()) // $16
+            .bind(signal_name); // $17
+        let row = match connection {
+            Some(conn) => q.fetch_one(conn).await,
+            None => q.fetch_one(&self.pool).await,
+        }
+        .map_err(PgError)?;
+
+        let created: bool = row.try_get("created").map_err(PgError)?;
+        if created {
+            snapshot.output_unflushed = false;
+            return Ok(CreateOutcome::Created);
+        }
+        let hash_bytes: Option<Vec<u8>> = row.try_get("existing_hash").map_err(PgError)?;
+        let existing_status_str: Option<String> =
+            row.try_get("existing_status").map_err(PgError)?;
+        let definition_hash = match hash_bytes {
+            Some(bytes) => glirulus_core::DefinitionHash::from_slice(&bytes).map_err(|_| {
+                BackendError::Backend(format!(
+                    "existing definition_hash for {} has invalid length {}",
+                    snapshot.instance_id,
+                    bytes.len()
+                ))
+            })?,
+            None => snapshot.definition_hash,
+        };
+        let existing_status = match existing_status_str.as_deref() {
+            Some("Completed") => SnapshotStatus::Completed,
+            Some("Failed") => SnapshotStatus::Failed,
+            Some("Cancelled") => SnapshotStatus::Cancelled,
+            Some("Paused") => SnapshotStatus::Paused,
+            _ => SnapshotStatus::InProgress,
+        };
+        Ok(CreateOutcome::Existing {
+            definition_hash,
+            status: existing_status,
+        })
+    }
+
     /// Admission never rewinds a snapshot created concurrently by another caller.
     /// # Errors
     ///

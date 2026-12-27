@@ -7,7 +7,7 @@ use glirulus_core::snapshot::{
 };
 use glirulus_core::workflow::{ConflictPolicy, WorkflowStatus};
 pub use glirulus_persistence::PrepareRunOutcome;
-use glirulus_persistence::{SignalStore, SnapshotStore};
+use glirulus_persistence::{CreateOutcome, SignalStore, SnapshotStore};
 
 use super::helpers::ResumeParkedPosition;
 use crate::error::RuntimeError;
@@ -100,7 +100,14 @@ where
     if matches!(conflict_policy, ConflictPolicy::TerminateExisting) {
         // Best-effort cleanup — if nothing exists the deletes are no-ops.
         match backend.load_snapshot(instance_id).await {
-            Ok(_existing) => {
+            Ok(existing) => {
+                if existing.definition_hash != definition_hash {
+                    return Err(WorkflowError::DefinitionMismatch {
+                        expected: definition_hash,
+                        found: existing.definition_hash,
+                    }
+                    .into());
+                }
                 tracing::info!("terminating existing instance before restart");
                 backend.delete_snapshot(instance_id).await?;
                 backend
@@ -122,8 +129,35 @@ where
         task_id: first_task.id,
     });
     snapshot.set_task_hint(&first_task);
-    backend.save_snapshot(&mut snapshot).await?;
-    Ok(PrepareRunOutcome::Fresh(Box::new(snapshot)))
+    match backend
+        .create_snapshot_if_absent_outcome(&mut snapshot)
+        .await?
+    {
+        CreateOutcome::Created => Ok(PrepareRunOutcome::Fresh(Box::new(snapshot))),
+        CreateOutcome::Existing {
+            definition_hash: found,
+            ..
+        } => {
+            if found != definition_hash {
+                return Err(WorkflowError::DefinitionMismatch {
+                    expected: definition_hash,
+                    found,
+                }
+                .into());
+            }
+            match conflict_policy {
+                ConflictPolicy::Fail | ConflictPolicy::TerminateExisting => {
+                    Err(RuntimeError::InstanceAlreadyExists(instance_id.to_string()))
+                }
+                ConflictPolicy::UseExisting => {
+                    let existing = backend.load_snapshot(instance_id).await?;
+                    let output = existing.state.completed_output().cloned();
+                    let status = existing.state.as_status();
+                    Ok(PrepareRunOutcome::ExistingStatus(status, output))
+                }
+            }
+        }
+    }
 }
 
 /// Prepare to resume a workflow from a saved snapshot.

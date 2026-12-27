@@ -198,6 +198,16 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
         let locked = self
             .lock_snapshot_for_mutation(connection, instance_id)
             .await?;
+        if matches!(
+            resolution,
+            WaitResolution::Expired | WaitResolution::Stopped
+        ) {
+            if let Some((mut snapshot, _)) = locked {
+                self.advance_signal_in(connection, &mut snapshot, signal_name, resolution)
+                    .await?;
+            }
+            return Ok(false);
+        }
         let inserted = self
             .insert_correlated_event_in(
                 connection,
@@ -314,6 +324,7 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
             .await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn advance_signal_in(
         &self,
         connection: &mut sqlx::PgConnection,
@@ -326,6 +337,7 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
         };
         let instance_id = snapshot.instance_id.to_string();
         let mut pending_deadline_changed = false;
+        let mut accepted_event_id: Option<String> = None;
         match resolution {
             WaitResolution::Accepted {
                 event_id,
@@ -341,6 +353,7 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
                     &payload,
                 )
                 .await?;
+                accepted_event_id = Some(event_id);
             }
             WaitResolution::Expired => {
                 snapshot.mark_failed("signal wait expired".into());
@@ -374,9 +387,50 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
                 .await?;
             return Ok(Some(payload));
         }
+
+        // When WaitArbitrator authorized a specific correlated event_id, select
+        // that exact row (even if already consumed on replay) rather than grabbing
+        // an arbitrary earlier uncorrelated FIFO event.
+        if let Some(event_id) = accepted_event_id {
+            let row = sqlx::query(
+                "SELECT id, payload, consumed_at
+                 FROM sayiir_workflow_events
+                 WHERE instance_id = $1 AND event_id = $2::text::uuid
+                 FOR UPDATE",
+            )
+            .bind(&instance_id)
+            .bind(&event_id)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(PgError)?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let id: i64 = row.try_get("id").map_err(PgError)?;
+            let payload =
+                bytes::Bytes::from(row.try_get::<Vec<u8>, _>("payload").map_err(PgError)?);
+            let consumed_at: Option<chrono::DateTime<chrono::Utc>> =
+                row.try_get("consumed_at").map_err(PgError)?;
+            self.complete_signal_in(connection, snapshot, signal_id, next_task_id, &payload)
+                .await?;
+            if consumed_at.is_none() {
+                sqlx::query(
+                    "UPDATE sayiir_workflow_events SET consumed_at = now()
+                     WHERE id = $1 AND consumed_at IS NULL",
+                )
+                .bind(id)
+                .execute(connection)
+                .await
+                .map_err(PgError)?;
+            }
+            return Ok(Some(payload));
+        }
+
         let row = sqlx::query(
-            "SELECT id,payload FROM sayiir_workflow_events WHERE instance_id=$1 AND signal_name=$2
-       AND consumed_at IS NULL ORDER BY id LIMIT 1 FOR UPDATE",
+            "SELECT id, payload FROM sayiir_workflow_events
+             WHERE instance_id = $1 AND signal_name = $2 AND consumed_at IS NULL
+             ORDER BY id LIMIT 1
+             FOR UPDATE",
         )
         .bind(&instance_id)
         .bind(signal_name)
@@ -394,12 +448,83 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
         let payload = bytes::Bytes::from(row.try_get::<Vec<u8>, _>("payload").map_err(PgError)?);
         self.complete_signal_in(connection, snapshot, signal_id, next_task_id, &payload)
             .await?;
-        sqlx::query("UPDATE sayiir_workflow_events SET consumed_at=now() WHERE id=$1 AND consumed_at IS NULL")
-      .bind(id)
-      .execute(connection)
-      .await
-      .map_err(PgError)?;
+        sqlx::query(
+            "UPDATE sayiir_workflow_events SET consumed_at = now()
+             WHERE id = $1 AND consumed_at IS NULL",
+        )
+        .bind(id)
+        .execute(connection)
+        .await
+        .map_err(PgError)?;
         Ok(Some(payload))
+    }
+
+    /// Settle pending Cancel / Pause signals on unclaimed `InProgress` or `Paused`
+    /// workflows so queued, backoff, `AtDelay`, `AtSignal`, and `Paused` workflows
+    /// transition promptly under `PooledWorker` alone without an external poller.
+    pub(crate) async fn settle_pending_control_signals(
+        &self,
+        limit: usize,
+    ) -> Result<(), BackendError> {
+        let eligible = self
+            .eligible_definitions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let rows = sqlx::query(
+            "SELECT sig.instance_id, sig.kind
+             FROM sayiir_workflow_signals sig
+             JOIN sayiir_workflow_snapshots s ON s.instance_id = sig.instance_id
+             WHERE sig.kind IN ('Cancel', 'Pause')
+               AND s.status IN ('InProgress', 'Paused')
+               AND ($2::bytea[] IS NULL OR s.definition_hash = ANY($2))
+               AND NOT EXISTS (
+                   SELECT 1 FROM sayiir_workflow_claims c
+                   WHERE c.instance_id = s.instance_id
+                     AND (c.expires_at IS NULL OR c.expires_at > now())
+               )
+             ORDER BY CASE sig.kind WHEN 'Cancel' THEN 0 ELSE 1 END, sig.created_at ASC
+             LIMIT $1
+             FOR UPDATE OF s SKIP LOCKED",
+        )
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(eligible)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(PgError)?;
+
+        for row in rows {
+            let instance_id = match row.try_get::<String, _>("instance_id") {
+                Ok(id) => id,
+                Err(e) => {
+                    tracing::warn!(error = %e, "skipping control signal row with invalid instance_id");
+                    continue;
+                }
+            };
+            let kind = match row.try_get::<String, _>("kind") {
+                Ok(k) => k,
+                Err(e) => {
+                    tracing::warn!(instance_id = %instance_id, error = %e, "skipping control signal row with invalid kind");
+                    continue;
+                }
+            };
+            let res = if kind == SignalKind::Cancel.as_ref() {
+                self.check_and_cancel(&instance_id, None).await
+            } else if kind == SignalKind::Pause.as_ref() {
+                self.check_and_pause(&instance_id).await
+            } else {
+                Ok(false)
+            };
+            if let Err(err) = res {
+                tracing::warn!(
+                    instance_id = %instance_id,
+                    kind = %kind,
+                    error = %err,
+                    "skipping pending control signal after per-row error",
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Existing worker polling advances due or buffered waits; no per-instance
@@ -427,7 +552,7 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
                AND NOT EXISTS (
                    SELECT 1 FROM sayiir_workflow_signals sig
                    WHERE sig.instance_id = s.instance_id
-                     AND sig.kind IN ('cancel', 'pause')
+                     AND sig.kind IN ('Cancel', 'Pause')
                )
                AND (
                    s.delay_wake_at <= now()
@@ -479,7 +604,7 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
         let has_pending_control: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                  SELECT 1 FROM sayiir_workflow_signals
-                 WHERE instance_id = $1 AND kind IN ('cancel', 'pause')
+                 WHERE instance_id = $1 AND kind IN ('Cancel', 'Pause')
              )",
         )
         .bind(&instance_id)
@@ -690,6 +815,7 @@ where
         fields(db.system = "postgresql"),
         err(level = tracing::Level::ERROR),
     )]
+    #[allow(clippy::too_many_lines)]
     async fn check_and_cancel(
         &self,
         instance_id: &str,
@@ -725,8 +851,15 @@ where
             return Ok(false);
         };
 
-        if !snapshot.state.is_in_progress() {
-            tx.rollback().await.map_err(PgError)?;
+        if !snapshot.state.is_in_progress() && !snapshot.state.is_paused() {
+            // Clear orphaned cancel signal on an already-terminal workflow.
+            sqlx::query("DELETE FROM sayiir_workflow_signals WHERE instance_id = $1 AND kind = $2")
+                .bind(instance_id)
+                .bind(SignalKind::Cancel.as_ref())
+                .execute(&mut *tx)
+                .await
+                .map_err(PgError)?;
+            tx.commit().await.map_err(PgError)?;
             return Ok(false);
         }
 
@@ -740,27 +873,15 @@ where
         let pos_kind = snapshot.position_kind();
         let wake_at = snapshot.delay_wake_at();
         let next_history_version = next_history_version(prev_history_version)?;
-        // History row's `current_task_id` records the task the workflow
-        // was interrupted at. `snapshot.current_task_id()` returns None
-        // here because `mark_cancelled` already transitioned to the
-        // Cancelled variant (current_task_id only matches InProgress
-        // AtTask), so binding it would lose the interrupted-task
-        // pointer in the indexed history column. Use the caller's
-        // `interrupted_at_task` directly.
         let task_id_bytes: Option<[u8; 32]> = interrupted_at_task.map(|t| *t.as_bytes());
         let task_id: Option<&[u8]> = task_id_bytes.as_ref().map(<[u8; 32]>::as_slice);
         let notify_payload = build_task_ready_payload(&snapshot);
 
-        // Pipeline the snapshot UPDATE and pg_notify into one statement.
-        // pg_notify lands in the outer SELECT (not a sibling CTE) so it
-        // can't be pruned by the planner — `FROM upd` forces upd to
-        // execute, and the WHERE gates the notify when there's no
-        // payload (cancel typically lands on a terminal state with no
-        // current_task_id, so payload is NULL).
         sqlx::query(
             "WITH upd AS (
                  UPDATE sayiir_workflow_snapshots
                  SET status = $1, error = $2,
+                     current_task_id = NULL, signal_name = NULL, task_tags = '{}',
                      position_kind = $3, delay_wake_at = $4,
                      history_version = $5, data_hash = $6,
                      completed_at = now(), updated_at = now()
@@ -793,7 +914,6 @@ where
         )
         .await?;
 
-        // Mark any still-active tasks as cancelled
         sqlx::query(
             "UPDATE sayiir_workflow_tasks SET status = 'cancelled', completed_at = now()
              WHERE instance_id = $1 AND status = 'active'",
@@ -803,13 +923,15 @@ where
         .await
         .map_err(PgError)?;
 
-        // Clear the signal
-        sqlx::query("DELETE FROM sayiir_workflow_signals WHERE instance_id = $1 AND kind = $2")
-            .bind(instance_id)
-            .bind(SignalKind::Cancel.as_ref())
-            .execute(&mut *tx)
-            .await
-            .map_err(PgError)?;
+        // Clear both cancel and any leftover pause signals.
+        sqlx::query(
+            "DELETE FROM sayiir_workflow_signals
+             WHERE instance_id = $1 AND kind IN ('Cancel', 'Pause')",
+        )
+        .bind(instance_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PgError)?;
 
         tx.commit().await.map_err(PgError)?;
         tracing::info!(instance_id, "workflow cancelled");
@@ -854,7 +976,13 @@ where
         };
 
         if !snapshot.state.is_in_progress() {
-            tx.rollback().await.map_err(PgError)?;
+            sqlx::query("DELETE FROM sayiir_workflow_signals WHERE instance_id = $1 AND kind = $2")
+                .bind(instance_id)
+                .bind(SignalKind::Pause.as_ref())
+                .execute(&mut *tx)
+                .await
+                .map_err(PgError)?;
+            tx.commit().await.map_err(PgError)?;
             return Ok(false);
         }
 
@@ -880,11 +1008,12 @@ where
         sqlx::query(
             "WITH upd AS (
                  UPDATE sayiir_workflow_snapshots
-                 SET status = $1, current_task_id = $2,
+                 SET status = $1, current_task_id = NULL,
+                     signal_name = NULL, task_tags = '{}',
                      completed_task_count = $3, position_kind = $4,
                      delay_wake_at = $5, history_version = $6,
                      data_hash = $7, updated_at = now()
-                 WHERE instance_id = $8
+                 WHERE instance_id = $8 AND ($2::bytea IS NULL OR TRUE)
                  RETURNING 1
              )
              SELECT pg_notify($9, $10) FROM upd WHERE $10 IS NOT NULL",
@@ -958,27 +1087,40 @@ where
 
         snapshot.mark_unpaused();
 
-        let (data, data_hash) = self.encode_blob(&mut snapshot)?;
+        let (data, data_hash) = self.encode_blob_preserving(&mut snapshot)?;
         let status = snapshot.state.as_ref();
         let task_id_bytes: Option<[u8; 32]> = snapshot.current_task_id().map(|t| *t.as_bytes());
         let task_id: Option<&[u8]> = task_id_bytes.as_ref().map(<[u8; 32]>::as_slice);
         let task_count = snapshot.completed_task_count();
         let pos_kind = snapshot.position_kind();
-        let wake_at = snapshot.delay_wake_at();
+        let wake_at = match &snapshot.state {
+            glirulus_core::snapshot::WorkflowSnapshotState::InProgress {
+                position: glirulus_core::snapshot::ExecutionPosition::AtSignal { wake_at, .. },
+                ..
+            } => *wake_at,
+            _ => snapshot.delay_wake_at(),
+        };
+        let signal_name = match &snapshot.state {
+            glirulus_core::snapshot::WorkflowSnapshotState::InProgress {
+                position: glirulus_core::snapshot::ExecutionPosition::AtSignal { signal_name, .. },
+                ..
+            } => Some(signal_name.as_str()),
+            _ => None,
+        };
+        let task_priority = i16::from(snapshot.current_task_priority());
+        let task_tags = snapshot.current_task_tags();
         let next_history_version = next_history_version(prev_history_version)?;
         let notify_payload = build_task_ready_payload(&snapshot);
 
-        // Unpause restores the snapshot to InProgress AtTask, so this is
-        // the one signal-store path that actually emits a NOTIFY.
-        // Folding it into the UPDATE eliminates the separate pg_notify
-        // round-trip.
         sqlx::query(
             "WITH upd AS (
                  UPDATE sayiir_workflow_snapshots
                  SET status = $1, current_task_id = $2,
                      completed_task_count = $3, position_kind = $4,
                      delay_wake_at = $5, history_version = $6,
-                     data_hash = $7, updated_at = now()
+                     data_hash = $7, signal_name = $11,
+                     task_priority = $12, task_tags = $13,
+                     updated_at = now()
                  WHERE instance_id = $8
                  RETURNING 1
              )
@@ -994,6 +1136,9 @@ where
         .bind(instance_id)
         .bind(TASK_READY_CHANNEL)
         .bind(notify_payload.as_deref())
+        .bind(signal_name)
+        .bind(task_priority)
+        .bind(task_tags)
         .execute(&mut *tx)
         .await
         .map_err(PgError)?;

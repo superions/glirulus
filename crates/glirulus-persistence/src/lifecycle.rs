@@ -13,7 +13,7 @@ use bytes::Bytes;
 use glirulus_core::snapshot::{ExecutionPosition, SignalKind, TaskHint, WorkflowSnapshot};
 use glirulus_core::workflow::{ConflictPolicy, WorkflowStatus};
 
-use crate::{BackendError, SignalStore, SnapshotStore};
+use crate::{BackendError, CreateOutcome, SignalStore, SnapshotStore};
 
 /// Outcome of [`prepare_run`].
 #[derive(Debug)]
@@ -126,36 +126,24 @@ where
     B: SnapshotStore + SignalStore,
 {
     glirulus_core::validate_instance_id(instance_id)?;
-    match backend.load_snapshot(instance_id).await {
-        Ok(existing) => {
-            if existing.definition_hash != definition_hash {
-                return Err(RunConflict::DefinitionMismatch {
-                    expected: definition_hash,
-                    found: existing.definition_hash,
-                });
+    if matches!(conflict_policy, ConflictPolicy::TerminateExisting) {
+        match backend.load_snapshot(instance_id).await {
+            Ok(existing) => {
+                if existing.definition_hash != definition_hash {
+                    return Err(RunConflict::DefinitionMismatch {
+                        expected: definition_hash,
+                        found: existing.definition_hash,
+                    });
+                }
+                backend.delete_snapshot(instance_id).await?;
+                backend
+                    .clear_signal(instance_id, SignalKind::Cancel)
+                    .await?;
+                backend.clear_signal(instance_id, SignalKind::Pause).await?;
             }
-            match conflict_policy {
-                ConflictPolicy::Fail => {
-                    return Err(RunConflict::AlreadyExists(instance_id.to_string()));
-                }
-                ConflictPolicy::UseExisting => {
-                    let output = existing.state.completed_output().cloned();
-                    return Ok(PrepareRunOutcome::ExistingStatus(
-                        existing.state.as_status(),
-                        output,
-                    ));
-                }
-                ConflictPolicy::TerminateExisting => {
-                    backend.delete_snapshot(instance_id).await?;
-                    backend
-                        .clear_signal(instance_id, SignalKind::Cancel)
-                        .await?;
-                    backend.clear_signal(instance_id, SignalKind::Pause).await?;
-                }
-            }
+            Err(BackendError::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
         }
-        Err(BackendError::NotFound(_)) => {}
-        Err(e) => return Err(e.into()),
     }
 
     let mut snapshot =
@@ -164,6 +152,33 @@ where
         task_id: first_task.id,
     });
     snapshot.set_task_hint(&first_task);
-    backend.save_snapshot(&mut snapshot).await?;
-    Ok(PrepareRunOutcome::Fresh(Box::new(snapshot)))
+
+    match backend
+        .create_snapshot_if_absent_outcome(&mut snapshot)
+        .await?
+    {
+        CreateOutcome::Created => Ok(PrepareRunOutcome::Fresh(Box::new(snapshot))),
+        CreateOutcome::Existing {
+            definition_hash: found,
+            ..
+        } => {
+            if found != definition_hash {
+                return Err(RunConflict::DefinitionMismatch {
+                    expected: definition_hash,
+                    found,
+                });
+            }
+            match conflict_policy {
+                ConflictPolicy::Fail | ConflictPolicy::TerminateExisting => {
+                    Err(RunConflict::AlreadyExists(instance_id.to_string()))
+                }
+                ConflictPolicy::UseExisting => {
+                    let existing = backend.load_snapshot(instance_id).await?;
+                    let output = existing.state.completed_output().cloned();
+                    let status = existing.state.as_status();
+                    Ok(PrepareRunOutcome::ExistingStatus(status, output))
+                }
+            }
+        }
+    }
 }

@@ -40,8 +40,11 @@ impl DurationLit {
             .parse()
             .map_err(|_| syn::Error::new(span, format!("invalid number in duration \"{s}\"")))?;
 
+        let millis = num.checked_mul(multiplier).ok_or_else(|| {
+            syn::Error::new(span, format!("duration \"{s}\" overflows u64 milliseconds"))
+        })?;
         Ok(Self {
-            millis: num * multiplier,
+            millis,
             _span: span,
         })
     }
@@ -108,5 +111,10 @@ mod tests {
     #[test]
     fn test_empty() {
         assert!(DurationLit::parse("", Span::call_site()).is_err());
+    }
+
+    #[test]
+    fn test_overflow_rejected() {
+        assert!(DurationLit::parse("18446744073709551615h", Span::call_site()).is_err());
     }
 }

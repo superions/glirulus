@@ -3,7 +3,9 @@
 //! This is a simple implementation that stores snapshots in a HashMap.
 //! Useful for testing and as a reference implementation.
 
-use crate::backend::{BackendError, SignalStore, SnapshotStore, TaskClaimStore, TaskResultStore};
+use crate::backend::{
+    BackendError, CreateOutcome, SignalStore, SnapshotStore, TaskClaimStore, TaskResultStore,
+};
 use chrono::{Duration, Utc};
 use glirulus_core::snapshot::{
     ExecutionPosition, PauseRequest, SignalKind, SignalRequest, TaskResult, WorkflowSnapshot,
@@ -112,13 +114,30 @@ impl SnapshotStore for InMemoryBackend {
     }
 
     async fn delete_snapshot(&self, instance_id: &str) -> Result<(), BackendError> {
-        let mut snapshots = self.snapshots.write().map_err(Self::lock_error)?;
-        snapshots
-            .remove(instance_id)
-            .ok_or_else(|| BackendError::NotFound(instance_id.to_string()))?;
-        // Clean up the task results cache for this instance.
+        {
+            let mut snapshots = self.snapshots.write().map_err(Self::lock_error)?;
+            snapshots
+                .remove(instance_id)
+                .ok_or_else(|| BackendError::NotFound(instance_id.to_string()))?;
+        }
         if let Ok(mut cache) = self.task_results_cache.write() {
             cache.remove(instance_id);
+        }
+        if let Ok(mut signals) = self.signals.write() {
+            signals.remove(instance_id);
+        }
+        if let Ok(mut events) = self.events.write() {
+            events.remove(instance_id);
+        }
+        let claim_prefix = format!("{instance_id}:");
+        if let Ok(mut claims) = self.claims.write() {
+            claims.retain(|k, _| !k.starts_with(&claim_prefix));
+        }
+        if let Ok(mut gens) = self.claim_generations.write() {
+            gens.retain(|k, _| !k.starts_with(&claim_prefix));
+        }
+        if let Ok(mut expiries) = self.claim_expiries.write() {
+            expiries.retain(|k, _| !k.starts_with(&claim_prefix));
         }
         Ok(())
     }
@@ -146,6 +165,21 @@ impl SnapshotStore for InMemoryBackend {
             }
         }
         self.save_snapshot(snapshot).await
+    }
+
+    async fn create_snapshot_if_absent_outcome(
+        &self,
+        snapshot: &mut WorkflowSnapshot,
+    ) -> Result<CreateOutcome, BackendError> {
+        let mut snapshots = self.snapshots.write().map_err(Self::lock_error)?;
+        if let Some(existing) = snapshots.get(snapshot.instance_id.as_ref()) {
+            return Ok(CreateOutcome::Existing {
+                definition_hash: existing.definition_hash,
+                status: glirulus_core::snapshot::SnapshotStatus::from(&existing.state),
+            });
+        }
+        snapshots.insert(Arc::clone(&snapshot.instance_id), snapshot.clone());
+        Ok(CreateOutcome::Created)
     }
 
     async fn save_task_result_fenced(
@@ -375,25 +409,33 @@ impl SignalStore for InMemoryBackend {
             }
         };
 
-        {
+        let transitioned = {
             let mut snapshots = self.snapshots.write().map_err(Self::lock_error)?;
             let snapshot = snapshots
                 .get_mut(instance_id)
                 .ok_or_else(|| BackendError::NotFound(instance_id.to_string()))?;
-            if !snapshot.state.is_in_progress() {
-                return Ok(false);
+            if snapshot.state.is_in_progress() || snapshot.state.is_paused() {
+                snapshot.mark_cancelled(request.reason, request.requested_by, interrupted_at_task);
+                true
+            } else {
+                false
             }
-            snapshot.mark_cancelled(request.reason, request.requested_by, interrupted_at_task);
-        }
+        };
 
         {
             let mut signals = self.signals.write().map_err(Self::lock_error)?;
             if let Some(inner) = signals.get_mut(instance_id) {
                 inner.remove(&SignalKind::Cancel);
+                if transitioned {
+                    inner.remove(&SignalKind::Pause);
+                }
                 if inner.is_empty() {
                     signals.remove(instance_id);
                 }
             }
+        }
+        if !transitioned {
+            return Ok(false);
         }
 
         Ok(true)
@@ -611,15 +653,61 @@ impl TaskClaimStore for InMemoryBackend {
             expiries.retain(|k, _| claims.contains_key(k));
         }
 
+        // Settle pending Cancel / Pause signals on unclaimed InProgress/Paused workflows
+        // so queued, backoff, AtDelay, AtSignal, and Paused workflows transition promptly.
+        let pending_controls: Vec<(Arc<str>, SignalKind)> = {
+            let snapshots = self.snapshots.read().map_err(Self::lock_error)?;
+            let signals = self.signals.read().map_err(Self::lock_error)?;
+            let claims = self.claims.read().map_err(Self::lock_error)?;
+            let mut items = Vec::new();
+            for (instance_id, inst_signals) in signals.iter() {
+                let prefix = format!("{instance_id}:");
+                let has_live_claim = claims.keys().any(|k| k.starts_with(&prefix));
+                if has_live_claim {
+                    continue;
+                }
+                let Some(snap) = snapshots.get(instance_id) else {
+                    continue;
+                };
+                if inst_signals.contains_key(&SignalKind::Cancel)
+                    && (snap.state.is_in_progress() || snap.state.is_paused())
+                {
+                    items.push((Arc::clone(instance_id), SignalKind::Cancel));
+                } else if inst_signals.contains_key(&SignalKind::Pause)
+                    && snap.state.is_in_progress()
+                {
+                    items.push((Arc::clone(instance_id), SignalKind::Pause));
+                }
+            }
+            items
+        };
+        for (instance_id, kind) in pending_controls {
+            match kind {
+                SignalKind::Cancel => {
+                    let _ = self.check_and_cancel(&instance_id, None).await;
+                }
+                SignalKind::Pause => {
+                    let _ = self.check_and_pause(&instance_id).await;
+                }
+            }
+        }
+
         // Collect delay-expired workflows that need position advancement
         let mut delay_advances: Vec<(Arc<str>, glirulus_core::TaskId)> = Vec::new();
         let mut delay_completions: Vec<(Arc<str>, glirulus_core::TaskId)> = Vec::new();
-        // Signal-related advancements: (instance_id, signal_name, next_task_id_or_none)
-        let mut signal_advances: Vec<(Arc<str>, String, Option<glirulus_core::TaskId>)> =
-            Vec::new();
+        // Signal-related advancements: (instance_id, signal_id, signal_name, next_task_id_or_none)
+        let mut signal_advances: Vec<(
+            Arc<str>,
+            glirulus_core::TaskId,
+            String,
+            Option<glirulus_core::TaskId>,
+        )> = Vec::new();
         // Signal timeout expirations: (instance_id, signal_id, next_task_id_or_none)
-        let mut signal_timeout_advances: Vec<(Arc<str>, String, Option<glirulus_core::TaskId>)> =
-            Vec::new();
+        let mut signal_timeout_advances: Vec<(
+            Arc<str>,
+            glirulus_core::TaskId,
+            Option<glirulus_core::TaskId>,
+        )> = Vec::new();
 
         {
             let snapshots = self.snapshots.read().map_err(Self::lock_error)?;
@@ -662,6 +750,7 @@ impl TaskClaimStore for InMemoryBackend {
                     WorkflowSnapshotState::InProgress {
                         position:
                             ExecutionPosition::AtSignal {
+                                signal_id,
                                 signal_name,
                                 wake_at,
                                 next_task_id,
@@ -674,17 +763,16 @@ impl TaskClaimStore for InMemoryBackend {
                             .and_then(|m| m.get(signal_name))
                             .is_some_and(|q| !q.is_empty());
                         if has_payload {
-                            // Signal arrived — advance
                             signal_advances.push((
                                 instance_id.clone(),
+                                *signal_id,
                                 signal_name.clone(),
                                 *next_task_id,
                             ));
                         } else if wake_at.is_some_and(|wt| Utc::now() >= wt) {
-                            // Timeout expired — advance with None payload
                             signal_timeout_advances.push((
                                 instance_id.clone(),
-                                signal_name.clone(),
+                                *signal_id,
                                 *next_task_id,
                             ));
                         }
@@ -694,7 +782,7 @@ impl TaskClaimStore for InMemoryBackend {
             }
         }
 
-        // Apply delay advancements with write lock
+        // Apply delay and signal advancements with write lock
         if !delay_advances.is_empty()
             || !delay_completions.is_empty()
             || !signal_advances.is_empty()
@@ -714,16 +802,14 @@ impl TaskClaimStore for InMemoryBackend {
                     snapshot.mark_completed(output);
                 }
             }
-            // Consume signal events and advance position
             {
                 let mut events = self.events.write().map_err(Self::lock_error)?;
-                for (instance_id, signal_name, next_task_id) in &signal_advances {
+                for (instance_id, signal_id, signal_name, next_task_id) in &signal_advances {
                     let payload = events
                         .get_mut(&**instance_id)
                         .and_then(|m| m.get_mut(signal_name))
                         .and_then(VecDeque::pop_front)
                         .unwrap_or_default();
-                    // Clean up empty queues
                     if let Some(by_signal) = events.get_mut(&**instance_id) {
                         if by_signal.get(signal_name).is_some_and(VecDeque::is_empty) {
                             by_signal.remove(signal_name);
@@ -733,32 +819,19 @@ impl TaskClaimStore for InMemoryBackend {
                         }
                     }
                     if let Some(snapshot) = snapshots.get_mut(instance_id) {
-                        // Store signal payload as a task result so the next step can use it
-                        snapshot.mark_task_completed(
-                            glirulus_core::TaskId::from(signal_name.as_str()),
-                            payload,
-                        );
+                        snapshot.mark_task_completed(*signal_id, payload.clone());
                         if let Some(next_id) = next_task_id {
                             snapshot
                                 .update_position(ExecutionPosition::AtTask { task_id: *next_id });
                         } else {
-                            let output = snapshot
-                                .get_task_result_bytes(&glirulus_core::TaskId::from(
-                                    signal_name.as_str(),
-                                ))
-                                .unwrap_or_default();
-                            snapshot.mark_completed(output);
+                            snapshot.mark_completed(payload);
                         }
                     }
                 }
             }
-            // Handle signal timeouts (advance with empty payload)
-            for (instance_id, signal_name, next_task_id) in &signal_timeout_advances {
+            for (instance_id, signal_id, next_task_id) in &signal_timeout_advances {
                 if let Some(snapshot) = snapshots.get_mut(instance_id) {
-                    snapshot.mark_task_completed(
-                        glirulus_core::TaskId::from(signal_name.as_str()),
-                        bytes::Bytes::new(),
-                    );
+                    snapshot.mark_task_completed(*signal_id, bytes::Bytes::new());
                     if let Some(next_id) = next_task_id {
                         snapshot.update_position(ExecutionPosition::AtTask { task_id: *next_id });
                     } else {
@@ -779,7 +852,6 @@ impl TaskClaimStore for InMemoryBackend {
                 continue;
             }
 
-            // Skip workflows with pending cancellation or pause requests
             if let Some(instance_signals) = signals.get(&**instance_id)
                 && (instance_signals.contains_key(&SignalKind::Cancel)
                     || instance_signals.contains_key(&SignalKind::Pause))
@@ -798,15 +870,12 @@ impl TaskClaimStore for InMemoryBackend {
                 let is_completed = completed_tasks.contains_key(task_id);
 
                 if !is_completed && !is_claimed {
-                    // Skip tasks whose retry backoff has not elapsed yet
                     if let Some(rs) = snapshot.task_retries.get(task_id)
                         && Utc::now() < rs.next_retry_at
                     {
                         continue;
                     }
 
-                    // Tag-based filtering: if worker has tags, only accept tasks
-                    // whose tags are a subset of the worker's tags (or untagged).
                     if !worker_tags.is_empty() {
                         let task_tags = snapshot.current_task_tags();
                         if !task_tags.is_empty()
@@ -831,19 +900,11 @@ impl TaskClaimStore for InMemoryBackend {
                             trace_parent: None,
                             snapshot: std::sync::Arc::new(snapshot.clone()),
                         });
-
-                        if available.len() >= limit {
-                            break;
-                        }
                     }
                 }
             }
         }
 
-        // Sort by (worker_bias, effective_priority). Worker bias is primary
-        // (avoid re-executing on the same worker that failed), then by effective
-        // priority with aging. Lower effective priority = higher urgency.
-        // Clamp to a minimum of 1s to prevent division by zero.
         #[allow(clippy::cast_sign_loss, clippy::cast_precision_loss)]
         let aging_secs = (aging_interval.num_milliseconds() as f64 / 1000.0).max(1.0);
         #[allow(clippy::cast_sign_loss, clippy::cast_precision_loss)]
@@ -869,6 +930,7 @@ impl TaskClaimStore for InMemoryBackend {
                 ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
             })
         });
+        available.truncate(limit);
 
         Ok(available)
     }
@@ -2000,39 +2062,6 @@ mod tests {
         );
     }
 
-    // ========================================================================
-    // Orphaned signals
-    // ========================================================================
-
-    #[tokio::test]
-    async fn test_delete_snapshot_leaves_orphaned_signals() {
-        let backend = InMemoryBackend::new();
-        let mut snapshot = WorkflowSnapshot::new("test-123", "hash-abc".into());
-        backend.save_snapshot(&mut snapshot).await.unwrap();
-
-        backend
-            .store_signal(
-                "test-123",
-                SignalKind::Cancel,
-                SignalRequest::new(Some("reason".to_string()), None),
-            )
-            .await
-            .unwrap();
-
-        // Delete the snapshot
-        backend.delete_snapshot("test-123").await.unwrap();
-
-        // Signal is still there (orphaned) — this documents current behavior
-        let signal = backend
-            .get_signal("test-123", SignalKind::Cancel)
-            .await
-            .unwrap();
-        assert!(
-            signal.is_some(),
-            "signal persists after snapshot deletion (orphaned)"
-        );
-    }
-
     #[tokio::test]
     async fn test_store_signal_overwrites_previous() {
         let backend = InMemoryBackend::new();
@@ -2531,5 +2560,113 @@ mod tests {
             .load_task_result("wf-1", &glirulus_core::TaskId::from("task-1"))
             .await;
         assert!(matches!(result, Err(BackendError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn test_delete_snapshot_cleans_signals_events_and_claims() {
+        let backend = InMemoryBackend::new();
+        let tid = glirulus_core::TaskId::from("t1");
+        let mut snap =
+            WorkflowSnapshot::with_initial_input("wf-clean", "h".into(), bytes::Bytes::from("1"));
+        snap.update_position(ExecutionPosition::AtTask { task_id: tid });
+        backend.save_snapshot(&mut snap).await.unwrap();
+        backend
+            .claim_task("wf-clean", &tid, "w1", Some(Duration::seconds(60)))
+            .await
+            .unwrap();
+        backend
+            .send_event("wf-clean", "sig", bytes::Bytes::from("ev"))
+            .await
+            .unwrap();
+        backend
+            .store_signal(
+                "wf-clean",
+                SignalKind::Pause,
+                SignalRequest::new(None, None),
+            )
+            .await
+            .unwrap();
+
+        backend.delete_snapshot("wf-clean").await.unwrap();
+        assert!(
+            backend
+                .get_signal("wf-clean", SignalKind::Pause)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .consume_event("wf-clean", "sig")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(backend.claims.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_find_available_tasks_sorts_before_limit_and_keys_signal_by_id() {
+        let backend = InMemoryBackend::new();
+        // Low priority (5) inserted with id "a", critical priority (1) with id "b"
+        let t_low = glirulus_core::TaskId::from("low");
+        let t_high = glirulus_core::TaskId::from("high");
+        for i in 0..20 {
+            let mut low = WorkflowSnapshot::with_initial_input(
+                &format!("wf-low-{i:02}"),
+                "h".into(),
+                bytes::Bytes::from("1"),
+            );
+            low.update_position(ExecutionPosition::AtTask { task_id: t_low });
+            low.task_priority = Some(5);
+            backend.save_snapshot(&mut low).await.unwrap();
+        }
+        let mut high =
+            WorkflowSnapshot::with_initial_input("wf-high", "h".into(), bytes::Bytes::from("1"));
+        high.update_position(ExecutionPosition::AtTask { task_id: t_high });
+        high.task_priority = Some(1);
+        backend.save_snapshot(&mut high).await.unwrap();
+
+        let top = backend
+            .find_available_tasks("w1", 1, Duration::seconds(300), &[])
+            .await
+            .unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].instance_id.as_ref(), "wf-high");
+
+        // Signal result must be keyed by signal_id, not signal_name
+        let sig_id = glirulus_core::TaskId::from("node_signal_1");
+        let next_id = glirulus_core::TaskId::from("after_signal");
+        let mut sig_snap =
+            WorkflowSnapshot::with_initial_input("wf-sig-key", "h".into(), bytes::Bytes::from("1"));
+        sig_snap.update_position(ExecutionPosition::AtSignal {
+            signal_id: sig_id,
+            signal_name: "external_event_name".into(),
+            wake_at: None,
+            next_task_id: Some(next_id),
+        });
+        backend.save_snapshot(&mut sig_snap).await.unwrap();
+        backend
+            .send_event(
+                "wf-sig-key",
+                "external_event_name",
+                bytes::Bytes::from("ok"),
+            )
+            .await
+            .unwrap();
+        let _ = backend
+            .find_available_tasks("w1", 10, Duration::seconds(300), &[])
+            .await
+            .unwrap();
+        let loaded = backend.load_snapshot("wf-sig-key").await.unwrap();
+        assert_eq!(
+            loaded.get_task_result_bytes(&sig_id).as_deref(),
+            Some(b"ok".as_slice())
+        );
+        assert!(
+            loaded
+                .get_task_result_bytes(&glirulus_core::TaskId::from("external_event_name"))
+                .is_none()
+        );
     }
 }

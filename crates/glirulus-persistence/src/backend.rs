@@ -13,7 +13,8 @@
 
 use chrono::Duration;
 use glirulus_core::snapshot::{
-    PauseRequest, SignalKind, SignalRequest, WorkflowSnapshot, WorkflowSnapshotState,
+    PauseRequest, SignalKind, SignalRequest, SnapshotStatus, WorkflowSnapshot,
+    WorkflowSnapshotState,
 };
 use glirulus_core::task_claim::{AvailableTask, FencedTaskClaim, TaskClaim};
 
@@ -318,6 +319,20 @@ impl BackendError {
 // SnapshotStore — core CRUD, every backend implements this
 // ---------------------------------------------------------------------------
 
+/// Outcome of an atomic create-if-absent snapshot admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateOutcome {
+    /// No snapshot existed for `instance_id`; the new snapshot was persisted.
+    Created,
+    /// A snapshot already existed for `instance_id` and was preserved unchanged.
+    Existing {
+        /// Definition hash stored on the existing snapshot.
+        definition_hash: glirulus_core::DefinitionHash,
+        /// Current lifecycle status of the existing snapshot.
+        status: SnapshotStatus,
+    },
+}
+
 /// Core snapshot CRUD operations.
 ///
 /// Every persistent backend must implement these 5 methods.
@@ -385,6 +400,31 @@ pub trait SnapshotStore: Send + Sync {
         _claim: &FencedTaskClaim,
     ) -> impl Future<Output = Result<(), BackendError>> + Send {
         self.save_task_result(instance_id, task_id, output)
+    }
+
+    /// Atomically create a snapshot only if `snapshot.instance_id` does not
+    /// already exist, returning [`CreateOutcome::Created`] or
+    /// [`CreateOutcome::Existing`].
+    ///
+    /// Backends with native atomic upsert/lock primitives override this to
+    /// eliminate check-then-act races under concurrent submissions.
+    fn create_snapshot_if_absent_outcome(
+        &self,
+        snapshot: &mut WorkflowSnapshot,
+    ) -> impl Future<Output = Result<CreateOutcome, BackendError>> + Send {
+        async move {
+            match self.load_snapshot(snapshot.instance_id.as_ref()).await {
+                Ok(existing) => Ok(CreateOutcome::Existing {
+                    definition_hash: existing.definition_hash,
+                    status: SnapshotStatus::from(&existing.state),
+                }),
+                Err(BackendError::NotFound(_)) => {
+                    self.save_snapshot(snapshot).await?;
+                    Ok(CreateOutcome::Created)
+                }
+                Err(e) => Err(e),
+            }
+        }
     }
 }
 
@@ -459,12 +499,14 @@ pub trait SignalStore: SnapshotStore {
                 return Ok(false);
             };
             let mut snapshot = self.load_snapshot(instance_id).await?;
-            if !snapshot.state.is_in_progress() {
+            if !snapshot.state.is_in_progress() && !snapshot.state.is_paused() {
+                self.clear_signal(instance_id, SignalKind::Cancel).await?;
                 return Ok(false);
             }
             snapshot.mark_cancelled(request.reason, request.requested_by, interrupted_at_task);
             self.save_snapshot(&mut snapshot).await?;
             self.clear_signal(instance_id, SignalKind::Cancel).await?;
+            self.clear_signal(instance_id, SignalKind::Pause).await?;
             Ok(true)
         }
     }

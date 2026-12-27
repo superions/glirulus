@@ -57,8 +57,7 @@ impl glirulus_core::codec::EnvelopeCodec for JsonCodec {
     }
 
     fn encode_branch_envelope(&self, key: &str, result_bytes: &[u8]) -> Result<Bytes, BoxError> {
-        let result_value: serde_json::Value =
-            serde_json::from_slice(result_bytes).unwrap_or(serde_json::Value::Null);
+        let result_value: serde_json::Value = serde_json::from_slice(result_bytes)?;
         let envelope = serde_json::json!({ "branch": key, "result": result_value });
         Ok(Bytes::from(serde_json::to_vec(&envelope)?))
     }
@@ -66,5 +65,23 @@ impl glirulus_core::codec::EnvelopeCodec for JsonCodec {
     fn encode_named_results(&self, results: &[(String, Bytes)]) -> Result<Bytes, BoxError> {
         let nbr = glirulus_core::branch_results::NamedBranchResults::new(results.to_vec());
         Ok(Bytes::from(serde_json::to_vec(&nbr)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glirulus_core::codec::EnvelopeCodec;
+
+    #[test]
+    fn encode_branch_envelope_rejects_corrupt_json_bytes() {
+        let codec = JsonCodec;
+        assert!(
+            codec
+                .encode_branch_envelope("a", b"{not valid json")
+                .is_err()
+        );
+        let ok = codec.encode_branch_envelope("a", b"42");
+        assert!(ok.is_ok());
     }
 }

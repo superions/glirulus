@@ -345,7 +345,11 @@ where
                     Err(ref e) if is_claim_lost_runtime_err(e) => {
                         return Ok(WorkflowStatus::InProgress);
                     }
-                    Ok(None) | Err(_) => {}
+                    Ok(None) => {}
+                    Err(save_err) => {
+                        claim.release_quietly().await;
+                        return Err(save_err);
+                    }
                 }
 
                 tracing::warn!(
@@ -355,12 +359,17 @@ where
                     "Task timed out — marking workflow failed"
                 );
                 snapshot.mark_failed(err.to_string());
-                if let Err(BackendError::ClaimLost(_)) = self
+                match self
                     .backend
                     .save_snapshot_fenced(snapshot, &claim.fenced)
                     .await
                 {
-                    return Ok(WorkflowStatus::InProgress);
+                    Ok(()) => {}
+                    Err(BackendError::ClaimLost(_)) => return Ok(WorkflowStatus::InProgress),
+                    Err(save_err) => {
+                        claim.release_quietly().await;
+                        return Err(save_err.into());
+                    }
                 }
                 claim.release_quietly().await;
                 Err(err)
@@ -387,7 +396,11 @@ where
                     Err(ref e) if is_claim_lost_runtime_err(e) => {
                         return Ok(WorkflowStatus::InProgress);
                     }
-                    Ok(None) | Err(_) => {}
+                    Ok(None) => {}
+                    Err(save_err) => {
+                        claim.release_quietly().await;
+                        return Err(save_err);
+                    }
                 }
 
                 tracing::error!(
@@ -438,7 +451,11 @@ where
                     Err(ref err) if is_claim_lost_runtime_err(err) => {
                         return Ok(WorkflowStatus::InProgress);
                     }
-                    Ok(None) | Err(_) => {}
+                    Ok(None) => {}
+                    Err(save_err) => {
+                        claim.release_quietly().await;
+                        return Err(save_err);
+                    }
                 }
 
                 tracing::error!(
@@ -911,7 +928,11 @@ where
                     Err(ref e) if is_claim_lost_runtime_err(e) => {
                         return Ok(WorkflowStatus::InProgress);
                     }
-                    Ok(None) | Err(_) => {}
+                    Ok(None) => {}
+                    Err(save_err) => {
+                        claim.release_quietly().await;
+                        return Err(save_err);
+                    }
                 }
 
                 tracing::warn!(
@@ -921,12 +942,17 @@ where
                     "Task timed out — marking workflow failed"
                 );
                 snapshot.mark_failed(err.to_string());
-                if let Err(BackendError::ClaimLost(_)) = self
+                match self
                     .backend
                     .save_snapshot_fenced(snapshot, &claim.fenced)
                     .await
                 {
-                    return Ok(WorkflowStatus::InProgress);
+                    Ok(()) => {}
+                    Err(BackendError::ClaimLost(_)) => return Ok(WorkflowStatus::InProgress),
+                    Err(save_err) => {
+                        claim.release_quietly().await;
+                        return Err(save_err.into());
+                    }
                 }
                 claim.release_quietly().await;
                 Err(err)
@@ -959,7 +985,11 @@ where
                     Err(ref e) if is_claim_lost_runtime_err(e) => {
                         return Ok(WorkflowStatus::InProgress);
                     }
-                    Ok(None) | Err(_) => {}
+                    Ok(None) => {}
+                    Err(save_err) => {
+                        claim.release_quietly().await;
+                        return Err(save_err);
+                    }
                 }
 
                 tracing::error!(
@@ -1010,7 +1040,11 @@ where
                     Err(ref err) if is_claim_lost_runtime_err(err) => {
                         return Ok(WorkflowStatus::InProgress);
                     }
-                    Ok(None) | Err(_) => {}
+                    Ok(None) => {}
+                    Err(save_err) => {
+                        claim.release_quietly().await;
+                        return Err(save_err);
+                    }
                 }
 
                 tracing::error!(

@@ -461,6 +461,14 @@ impl WorkflowContinuation {
     }
 
     /// Set the affinity tags on a specific task node found by ID.
+    /// Set the execution priority on a specific task node found by ID.
+    pub fn set_task_priority(&mut self, target_id: &crate::TaskId, new_priority: Option<u8>) {
+        if let Some(WorkflowContinuation::Task { priority, .. }) = self.find_task_mut(target_id) {
+            *priority = new_priority;
+        }
+    }
+
+    /// Set the affinity tags on a specific task node found by ID.
     pub fn set_task_tags(&mut self, target_id: &crate::TaskId, new_tags: Vec<String>) {
         if let Some(WorkflowContinuation::Task { tags, .. }) = self.find_task_mut(target_id) {
             *tags = new_tags;

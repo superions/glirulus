@@ -115,4 +115,4 @@ pub use glirulus_core::task_context;
 pub use glirulus_core::workflow::ConflictPolicy;
 #[cfg(feature = "macros")]
 pub use glirulus_macros::{BranchKey, task, workflow};
-pub use glirulus_persistence as persistence;
+pub use glirulus_persistence::{self as persistence, CreateOutcome};
