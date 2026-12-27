@@ -78,14 +78,11 @@ pub fn init_tracing(default_service_name: &str) {
             {
                 Ok(e) => e,
                 Err(err) => {
-                    #[allow(clippy::print_stderr)]
-                    {
-                        eprintln!("sayiir: failed to create OTLP exporter: {err}");
-                    }
-                    tracing_subscriber::registry()
+                    let _ = tracing_subscriber::registry()
                         .with(filter)
                         .with(fmt_layer)
-                        .init();
+                        .try_init();
+                    tracing::warn!(error = %err, "glirulus: failed to create OTLP exporter; continuing with fmt subscriber");
                     return;
                 }
             };
@@ -102,20 +99,20 @@ pub fn init_tracing(default_service_name: &str) {
             let tracer = provider.tracer("sayiir");
             let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
 
-            tracing_subscriber::registry()
+            let _ = tracing_subscriber::registry()
                 .with(filter)
                 .with(fmt_layer)
                 .with(otel_layer)
-                .init();
+                .try_init();
 
             if let Ok(mut guard) = PROVIDER.lock() {
                 *guard = Some(provider);
             }
         } else {
-            tracing_subscriber::registry()
+            let _ = tracing_subscriber::registry()
                 .with(filter)
                 .with(fmt_layer)
-                .init();
+                .try_init();
         }
     });
 }

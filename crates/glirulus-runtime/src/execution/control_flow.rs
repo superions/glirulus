@@ -56,20 +56,20 @@ pub(crate) fn compute_wake_at(
     duration: &std::time::Duration,
 ) -> Result<DateTime<Utc>, RuntimeError> {
     let now = Utc::now();
-    chrono::Duration::from_std(*duration)
-        .map(|d| now + d)
-        .map_err(|e| RuntimeError::from(WorkflowError::ResumeError(e.to_string())))
+    let delta = chrono::Duration::from_std(*duration)
+        .map_err(|e| RuntimeError::from(WorkflowError::ResumeError(e.to_string())))?;
+    now.checked_add_signed(delta).ok_or_else(|| {
+        RuntimeError::from(WorkflowError::ResumeError(
+            "delay wake_at timestamp overflow".into(),
+        ))
+    })
 }
 
 /// Compute an optional signal timeout deadline.
 pub(crate) fn compute_signal_timeout(
     timeout: Option<&std::time::Duration>,
 ) -> Option<DateTime<Utc>> {
-    timeout.and_then(|d| {
-        chrono::Duration::from_std(*d)
-            .ok()
-            .map(|cd| Utc::now() + cd)
-    })
+    timeout.map(|d| glirulus_core::snapshot::checked_add_std_duration(Utc::now(), *d))
 }
 
 /// Persist a park checkpoint for the main (non-branch) executors.

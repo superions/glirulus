@@ -13,11 +13,9 @@ use crate::task::TaskMetadata;
 use crate::workflow::WorkflowContinuation;
 
 /// Validate that a duration value is finite and non-negative.
-fn validate_duration(secs: f64, label: &str) -> Result<(), BuildError> {
-    if !secs.is_finite() || secs < 0.0 {
-        return Err(BuildError::InvalidDuration(label.to_string()));
-    }
-    Ok(())
+fn validate_duration(secs: f64, label: &str) -> Result<std::time::Duration, BuildError> {
+    std::time::Duration::try_from_secs_f64(secs)
+        .map_err(|_| BuildError::InvalidDuration(label.to_string()))
 }
 
 /// A binding-agnostic builder task.
@@ -334,7 +332,7 @@ pub fn build_continuation(tasks: &[BuilderTask]) -> Result<WorkflowContinuation,
                 duration_secs,
             } => WorkflowContinuation::Delay {
                 id: delay_id.clone(),
-                duration: std::time::Duration::from_secs_f64(*duration_secs),
+                duration: validate_duration(*duration_secs, "delay duration")?,
                 next: current.map(Box::new),
             },
             BuilderTask::AwaitSignal {
@@ -344,7 +342,9 @@ pub fn build_continuation(tasks: &[BuilderTask]) -> Result<WorkflowContinuation,
             } => WorkflowContinuation::AwaitSignal {
                 id: signal_id.clone(),
                 signal_name: signal_name.clone(),
-                timeout: timeout_secs.map(std::time::Duration::from_secs_f64),
+                timeout: timeout_secs
+                    .map(|secs| validate_duration(secs, "timeout"))
+                    .transpose()?,
                 next: current.map(Box::new),
             },
             BuilderTask::Fork {
@@ -449,4 +449,24 @@ pub fn build_continuation(tasks: &[BuilderTask]) -> Result<WorkflowContinuation,
     }
 
     current.ok_or(BuildError::EmptyWorkflow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_overflowing_finite_duration() {
+        let mut fb = FlowBuilder::new();
+        assert!(fb.add_delay("d1".into(), 1e300).is_err());
+        assert!(
+            fb.add_signal("s1".into(), "sig".into(), Some(1e300))
+                .is_err()
+        );
+        let direct = build_continuation(&[BuilderTask::Delay {
+            delay_id: "d1".into(),
+            duration_secs: 1e300,
+        }]);
+        assert!(direct.is_err());
+    }
 }

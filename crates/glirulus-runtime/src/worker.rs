@@ -25,6 +25,9 @@ use tokio::sync::mpsc;
 
 // Keep nominal types here so implementation splits preserve their defining paths.
 mod actor;
+
+/// Minimum allowed task claim TTL (2 ms) so heartbeat intervals remain non-zero.
+pub const MIN_CLAIM_TTL: Duration = Duration::from_millis(2);
 mod continuation;
 mod dispatch;
 
@@ -232,9 +235,17 @@ where
     /// manually released. Prefer a finite TTL (default 5 minutes) so
     /// crashed-worker recovery happens via the eligibility predicate's
     /// `expires_at > now()` check.
+    /// # Panics
+    ///
+    /// Panics if `ttl` is `Some(d)` where `d < MIN_CLAIM_TTL` (2 ms).
     #[must_use]
     pub fn with_claim_ttl(mut self, ttl: Option<Duration>) -> Self {
-        if ttl.is_none() {
+        if let Some(d) = ttl {
+            assert!(
+                d >= MIN_CLAIM_TTL,
+                "claim_ttl must be at least 2ms (got {d:?})"
+            );
+        } else {
             tracing::warn!(
                 "PooledWorker::with_claim_ttl(None) disables claim expiry; \
                  a crashed worker will pin its workflow until manual release"
@@ -362,8 +373,18 @@ where
     }
 
     /// Set the TTL for task claims (default: 5 minutes).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ttl` is `Some(d)` where `d < MIN_CLAIM_TTL` (2 ms).
     #[must_use]
     pub fn claim_ttl(mut self, ttl: Option<Duration>) -> Self {
+        if let Some(d) = ttl {
+            assert!(
+                d >= MIN_CLAIM_TTL,
+                "claim_ttl must be at least 2ms (got {d:?})"
+            );
+        }
         self.claim_ttl = ttl;
         self
     }

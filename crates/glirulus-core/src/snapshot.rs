@@ -12,6 +12,41 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::task::RetryPolicy;
+use crate::validation::truncate_error_message;
+
+/// Safe upper-bound UTC timestamp (`9999-12-31T23:59:59Z`) accepted by chrono,
+/// `PostgreSQL` `TIMESTAMPTZ`, and strict RFC 3339 serializers.
+fn max_safe_utc() -> DateTime<Utc> {
+    DateTime::<Utc>::from_timestamp(253_402_300_799, 0).unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
+/// Add a `chrono::Duration` to `base` without panicking on overflow, clamping
+/// to a safe UTC ceiling (`9999-12-31T23:59:59Z`).
+#[must_use]
+pub fn checked_add_chrono_duration(base: DateTime<Utc>, delta: chrono::Duration) -> DateTime<Utc> {
+    let ceiling = max_safe_utc();
+    base.checked_add_signed(delta)
+        .map_or(ceiling, |ts| ts.min(ceiling))
+}
+
+/// Add a `std::time::Duration` to `base` without panicking on overflow,
+/// clamping to a safe UTC ceiling (`9999-12-31T23:59:59Z`).
+#[must_use]
+pub fn checked_add_std_duration(base: DateTime<Utc>, delta: std::time::Duration) -> DateTime<Utc> {
+    let ceiling = max_safe_utc();
+    chrono::Duration::from_std(delta)
+        .ok()
+        .and_then(|cd| base.checked_add_signed(cd))
+        .map_or(ceiling, |ts| ts.min(ceiling))
+}
+
+struct RedactedBytes(usize);
+
+impl std::fmt::Debug for RedactedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} bytes>", self.0)
+    }
+}
 
 /// Completed-task results keyed by [`TaskId`](crate::TaskId). `FxHashMap`, not
 /// the std default: `TaskId` is already a 32-byte SHA-256, so `SipHash` is
@@ -151,12 +186,21 @@ pub enum ExecutionPosition {
 }
 
 /// Result of a completed task execution.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TaskResult {
     /// The task ID that produced this result.
     pub task_id: crate::TaskId,
     /// The serialized output of the task.
     pub output: Bytes,
+}
+
+impl std::fmt::Debug for TaskResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskResult")
+            .field("task_id", &self.task_id)
+            .field("output", &RedactedBytes(self.output.len()))
+            .finish()
+    }
 }
 
 /// A request to cancel a workflow.
@@ -287,7 +331,7 @@ impl From<SignalRequest> for PauseRequest {
 }
 
 /// State of a workflow snapshot.
-#[derive(Debug, Clone, Serialize, Deserialize, strum::AsRefStr, strum::EnumDiscriminants)]
+#[derive(Clone, Serialize, Deserialize, strum::AsRefStr, strum::EnumDiscriminants)]
 #[strum_discriminants(name(SnapshotStatus))]
 #[strum_discriminants(derive(strum::EnumString, strum::AsRefStr))]
 #[strum_discriminants(
@@ -344,6 +388,58 @@ pub enum WorkflowSnapshotState {
         /// ID of the last completed task (for deterministic resume).
         last_completed_task_id: Option<crate::TaskId>,
     },
+}
+
+impl std::fmt::Debug for WorkflowSnapshotState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InProgress {
+                position,
+                completed_tasks,
+                last_completed_task_id,
+            } => f
+                .debug_struct("InProgress")
+                .field("position", position)
+                .field("completed_tasks", completed_tasks)
+                .field("last_completed_task_id", last_completed_task_id)
+                .finish(),
+            Self::Completed { final_output } => f
+                .debug_struct("Completed")
+                .field("final_output", &RedactedBytes(final_output.len()))
+                .finish(),
+            Self::Failed { error } => f.debug_struct("Failed").field("error", error).finish(),
+            Self::Cancelled {
+                reason,
+                cancelled_by,
+                cancelled_at,
+                completed_tasks,
+                interrupted_at_task,
+            } => f
+                .debug_struct("Cancelled")
+                .field("reason", reason)
+                .field("cancelled_by", cancelled_by)
+                .field("cancelled_at", cancelled_at)
+                .field("completed_tasks", completed_tasks)
+                .field("interrupted_at_task", interrupted_at_task)
+                .finish(),
+            Self::Paused {
+                reason,
+                paused_by,
+                paused_at,
+                completed_tasks,
+                position,
+                last_completed_task_id,
+            } => f
+                .debug_struct("Paused")
+                .field("reason", reason)
+                .field("paused_by", paused_by)
+                .field("paused_at", paused_at)
+                .field("completed_tasks", completed_tasks)
+                .field("position", position)
+                .field("last_completed_task_id", last_completed_task_id)
+                .finish(),
+        }
+    }
 }
 
 impl WorkflowSnapshotState {
@@ -510,7 +606,7 @@ impl WorkflowSnapshotState {
 /// - The current execution state
 /// - All completed task results
 /// - The initial input (for resuming from the beginning)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WorkflowSnapshot {
     /// Unique identifier for this workflow instance.
     pub instance_id: Arc<str>,
@@ -561,6 +657,29 @@ pub struct WorkflowSnapshot {
     /// literal-constructible — treat as internal.
     #[serde(skip)]
     pub output_unflushed: bool,
+}
+
+impl std::fmt::Debug for WorkflowSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkflowSnapshot")
+            .field("instance_id", &self.instance_id)
+            .field("definition_hash", &self.definition_hash)
+            .field("state", &self.state)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .field(
+                "initial_input",
+                &self.initial_input.as_ref().map(|b| RedactedBytes(b.len())),
+            )
+            .field("task_deadline", &self.task_deadline)
+            .field("task_retries", &self.task_retries)
+            .field("loop_iterations", &self.loop_iterations)
+            .field("task_priority", &self.task_priority)
+            .field("task_tags", &self.task_tags)
+            .field("trace_parent", &self.trace_parent)
+            .field("output_unflushed", &self.output_unflushed)
+            .finish()
+    }
 }
 
 impl WorkflowSnapshot {
@@ -816,14 +935,12 @@ impl WorkflowSnapshot {
     /// Set a task deadline from a timeout duration.
     ///
     /// Computes `deadline = Utc::now() + timeout` and stores it in the snapshot.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn set_task_deadline(&mut self, task_id: crate::TaskId, timeout: std::time::Duration) {
-        let deadline =
-            Utc::now() + chrono::Duration::from_std(timeout).unwrap_or(chrono::Duration::MAX);
+        let deadline = checked_add_std_duration(Utc::now(), timeout);
         self.task_deadline = Some(TaskDeadline {
             task_id,
             deadline,
-            timeout_ms: timeout.as_millis() as u64,
+            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         });
     }
 
@@ -832,11 +949,10 @@ impl WorkflowSnapshot {
     /// Call this right before actual task execution so the deadline reflects
     /// the true execution start, not the earlier moment when the deadline was
     /// first persisted (which includes snapshot-save I/O overhead).
-    #[allow(clippy::cast_possible_wrap)]
     pub fn refresh_task_deadline(&mut self) {
         if let Some(d) = &mut self.task_deadline {
-            let timeout = chrono::Duration::milliseconds(d.timeout_ms as i64);
-            d.deadline = Utc::now() + timeout;
+            let timeout = std::time::Duration::from_millis(d.timeout_ms);
+            d.deadline = checked_add_std_duration(Utc::now(), timeout);
         }
     }
 
@@ -883,18 +999,36 @@ impl WorkflowSnapshot {
                 last_failed_worker: None,
                 next_retry_at: Utc::now(),
             });
-        entry.attempts += 1;
-        entry.last_error = error.to_string();
+        entry.attempts = entry.attempts.saturating_add(1);
+        entry.last_error = truncate_error_message(error);
         entry.last_failed_worker = worker_id.map(ToString::to_string);
         entry.policy = policy.clone();
 
-        let exponent = entry.attempts.saturating_sub(1);
+        let exponent = entry.attempts.saturating_sub(1).min(i32::MAX as u32);
+        let base_multiplier =
+            if policy.backoff_multiplier.is_finite() && policy.backoff_multiplier > 0.0 {
+                f64::from(policy.backoff_multiplier)
+            } else {
+                1.0
+            };
         #[allow(clippy::cast_possible_wrap)]
-        let multiplier = policy.backoff_multiplier.powi(exponent as i32);
-        #[allow(clippy::cast_precision_loss)]
-        let delay_ms = (policy.initial_delay.as_millis() as f64 * f64::from(multiplier)) as i64;
-        let delay = chrono::Duration::milliseconds(delay_ms);
-        entry.next_retry_at = Utc::now() + delay;
+        let scaled_secs =
+            policy.initial_delay.as_secs_f64() * base_multiplier.powi(exponent as i32);
+        // Cap unbounded exponential backoff to a safe finite ceiling (100 years)
+        // before applying any caller-specified `policy.max_delay`.
+        let max_unbounded_retry_delay = std::time::Duration::from_secs(100 * 365 * 24 * 3600);
+        let max_cap = policy
+            .max_delay
+            .unwrap_or(max_unbounded_retry_delay)
+            .min(max_unbounded_retry_delay);
+        let delay = if scaled_secs.is_finite() && scaled_secs >= 0.0 {
+            std::time::Duration::try_from_secs_f64(scaled_secs)
+                .unwrap_or(max_cap)
+                .min(max_cap)
+        } else {
+            max_cap
+        };
+        entry.next_retry_at = checked_add_std_duration(Utc::now(), delay);
 
         self.updated_at = Self::current_timestamp();
         entry.next_retry_at
@@ -966,6 +1100,11 @@ impl WorkflowSnapshot {
         self.task_deadline = None;
         self.task_retries.clear();
         self.loop_iterations.clear();
+        let error = if error.len() > crate::validation::MAX_ERROR_MESSAGE_BYTES {
+            truncate_error_message(&error)
+        } else {
+            error
+        };
         self.state = WorkflowSnapshotState::Failed { error };
         self.updated_at = Self::current_timestamp();
     }
@@ -1788,6 +1927,81 @@ mod proptests {
                 state.as_terminal_status().is_some(),
                 !state.is_in_progress(),
             );
+        }
+    }
+
+    #[test]
+    fn record_retry_honors_max_delay_and_survives_50_attempts() {
+        let mut snap = WorkflowSnapshot::new("wf-retry-cap", "hash".into());
+        let task_id = crate::TaskId::from("flaky");
+        let policy = RetryPolicy {
+            max_retries: 100,
+            initial_delay: std::time::Duration::from_secs(1),
+            backoff_multiplier: 2.0,
+            max_delay: Some(std::time::Duration::from_secs(30)),
+        };
+        for _ in 0..55 {
+            let before = Utc::now();
+            let next_at = snap.record_retry(task_id, &policy, "transient", Some("w1"));
+            let delta = next_at.signed_duration_since(before);
+            assert!(delta <= chrono::Duration::seconds(32));
+        }
+
+        // Unbounded policy with 60+ attempts and NaN multiplier must never panic
+        let unbounded = RetryPolicy {
+            max_retries: 100,
+            initial_delay: std::time::Duration::from_secs(1),
+            backoff_multiplier: 10.0,
+            max_delay: None,
+        };
+        for _ in 0..60 {
+            let _ = snap.record_retry(crate::TaskId::from("unbounded"), &unbounded, "err", None);
+        }
+        let nan_policy = RetryPolicy {
+            max_retries: 5,
+            initial_delay: std::time::Duration::from_secs(1),
+            backoff_multiplier: f32::NAN,
+            max_delay: None,
+        };
+        let _ = snap.record_retry(crate::TaskId::from("nan"), &nan_policy, "err", None);
+    }
+
+    #[test]
+    fn deadlines_clamp_without_panicking_on_duration_max() {
+        let mut snap = WorkflowSnapshot::new("wf-max-deadline", "hash".into());
+        snap.set_task_deadline(crate::TaskId::from("t1"), std::time::Duration::MAX);
+        snap.refresh_task_deadline();
+        assert!(snap.task_deadline.is_some());
+    }
+
+    #[test]
+    fn snapshot_debug_redacts_raw_bytes_and_truncates_errors() {
+        let secret = "TOP_SECRET_CREDENTIAL_XYZ";
+        let mut snap = WorkflowSnapshot::with_initial_input(
+            "wf-redact",
+            "hash".into(),
+            Bytes::from_static(secret.as_bytes()),
+        );
+        snap.mark_task_completed(
+            crate::TaskId::from("t1"),
+            Bytes::from_static(secret.as_bytes()),
+        );
+        let dbg = format!("{snap:?}");
+        assert!(!dbg.contains(secret), "Debug output leaked payload: {dbg}");
+        assert!(dbg.contains("<25 bytes>"));
+
+        snap.mark_completed(Bytes::from_static(secret.as_bytes()));
+        let dbg_done = format!("{snap:?}");
+        assert!(!dbg_done.contains(secret));
+        assert!(dbg_done.contains("<25 bytes>"));
+
+        let huge_error = "E".repeat(crate::validation::MAX_ERROR_MESSAGE_BYTES * 2);
+        snap.mark_failed(huge_error);
+        if let WorkflowSnapshotState::Failed { error } = &snap.state {
+            assert!(error.len() <= crate::validation::MAX_ERROR_MESSAGE_BYTES);
+            assert!(error.ends_with("... [truncated]"));
+        } else {
+            panic!("expected Failed state");
         }
     }
 }

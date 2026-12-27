@@ -72,7 +72,7 @@ where
 
         match row {
             Some(r) => {
-                let raw: &[u8] = r.get("data");
+                let raw: &[u8] = r.try_get("data").map_err(PgError)?;
                 let mut snapshot = self.decode(raw)?;
                 let outputs = crate::history::fetch_task_outputs(&self.pool, instance_id).await?;
                 snapshot.hydrate_task_outputs(outputs);

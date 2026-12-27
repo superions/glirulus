@@ -3,7 +3,7 @@
 
 [package]
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 name = "glirulus-postgres"
 version = "2.0.0"
 authors = ["Yacine Bouraoui <ybsoft2011@live.com>"]

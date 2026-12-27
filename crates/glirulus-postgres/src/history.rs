@@ -57,7 +57,7 @@ where
     // hash every TaskId for nothing.
     let mut outputs = Vec::with_capacity(rows.len());
     for row in rows {
-        let task_id_bytes: &[u8] = row.get("task_id");
+        let task_id_bytes: &[u8] = row.try_get("task_id").map_err(PgError)?;
         let task_id = glirulus_core::TaskId::from_slice(task_id_bytes).map_err(|_| {
       // sayiir_workflow_tasks.task_id is BYTEA after migration 008
       // and is always written as a 32-byte SHA-256 (`digest(...,
@@ -74,7 +74,7 @@ where
         task_id_bytes.len()
       ))
     })?;
-        let output: Vec<u8> = row.get("output");
+        let output: Vec<u8> = row.try_get("output").map_err(PgError)?;
         outputs.push((task_id, Bytes::from(output)));
     }
     Ok(outputs)
@@ -104,8 +104,8 @@ where
 
     let mut grouped: HashMap<String, Vec<(glirulus_core::TaskId, Bytes)>> = HashMap::new();
     for row in rows {
-        let instance_id: String = row.get("instance_id");
-        let task_id_bytes: &[u8] = row.get("task_id");
+        let instance_id: String = row.try_get("instance_id").map_err(PgError)?;
+        let task_id_bytes: &[u8] = row.try_get("task_id").map_err(PgError)?;
         // See note in `fetch_task_outputs` — task_id is always a
         // 32-byte SHA-256 in this schema. A wrong size means schema
         // corruption; surface it as a backend error rather than
@@ -117,7 +117,7 @@ where
         task_id_bytes.len()
       ))
     })?;
-        let output: Vec<u8> = row.get("output");
+        let output: Vec<u8> = row.try_get("output").map_err(PgError)?;
         grouped
             .entry(instance_id)
             .or_default()
@@ -163,7 +163,7 @@ where
         .fetch_one(executor)
         .await
         .map_err(PgError)?;
-        Ok(row.get("data"))
+        Ok(row.try_get("data").map_err(PgError)?)
     }
 
     /// Lock the snapshot row for mutation and load the latest blob.
@@ -181,6 +181,25 @@ where
         &self,
         tx: &mut PgConnection,
         instance_id: &str,
+    ) -> Result<Option<(WorkflowSnapshot, i32)>, BackendError> {
+        self.lock_snapshot_for_mutation_inner(tx, instance_id, false)
+            .await
+    }
+
+    pub(crate) async fn lock_snapshot_for_mutation_skip_locked(
+        &self,
+        tx: &mut PgConnection,
+        instance_id: &str,
+    ) -> Result<Option<(WorkflowSnapshot, i32)>, BackendError> {
+        self.lock_snapshot_for_mutation_inner(tx, instance_id, true)
+            .await
+    }
+
+    async fn lock_snapshot_for_mutation_inner(
+        &self,
+        tx: &mut PgConnection,
+        instance_id: &str,
+        skip_locked: bool,
     ) -> Result<Option<(WorkflowSnapshot, i32)>, BackendError> {
         // Statement 1 — take FOR UPDATE on s alone.
         //
@@ -203,18 +222,23 @@ where
         // is right there in the DB. Repro:
         // `multi_stage_scatter_gather` with 4 parallel branches racing
         // `save_task_result`.
-        let row = sqlx::query(
+        let lock_sql = if skip_locked {
             "SELECT history_version FROM sayiir_workflow_snapshots
              WHERE instance_id = $1
-             FOR UPDATE",
-        )
-        .bind(instance_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(PgError)?;
+             FOR UPDATE SKIP LOCKED"
+        } else {
+            "SELECT history_version FROM sayiir_workflow_snapshots
+             WHERE instance_id = $1
+             FOR UPDATE"
+        };
+        let row = sqlx::query(lock_sql)
+            .bind(instance_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PgError)?;
 
         let Some(row) = row else { return Ok(None) };
-        let history_version: i32 = row.get("history_version");
+        let history_version: i32 = row.try_get("history_version").map_err(PgError)?;
 
         // Statement 2 — blob + outputs in one round-trip.
         //
@@ -256,13 +280,13 @@ where
         // save_snapshot CTE's snapshot↔history atomicity). sqlx's
         // `Vec<u8>` Decode panics on NULL; surface it as a clean
         // `NotFound` instead so workers see a structured error.
-        let data: Option<Vec<u8>> = row.get("data");
+        let data: Option<Vec<u8>> = row.try_get("data").map_err(PgError)?;
         let Some(data) = data else {
             return Ok(None);
         };
         let mut snapshot = self.decode(&data)?;
-        let task_ids: Vec<Vec<u8>> = row.get("task_ids");
-        let outputs_vec: Vec<Vec<u8>> = row.get("outputs");
+        let task_ids: Vec<Vec<u8>> = row.try_get("task_ids").map_err(PgError)?;
+        let outputs_vec: Vec<Vec<u8>> = row.try_get("outputs").map_err(PgError)?;
         // `Vec`, not `HashMap`: `hydrate_task_outputs` only iterates these.
         let mut outputs = Vec::with_capacity(task_ids.len());
         for (tid_bytes, output) in task_ids.into_iter().zip(outputs_vec) {

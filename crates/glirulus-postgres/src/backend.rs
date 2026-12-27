@@ -319,7 +319,7 @@ async fn check_pg_version(pool: &PgPool) -> Result<(), BackendError> {
         .await
         .map_err(PgError)?;
 
-    let version_str: &str = row.get("server_version_num");
+    let version_str: &str = row.try_get("server_version_num").map_err(PgError)?;
     let version_num: u32 = version_str.parse().map_err(|e| {
         BackendError::Backend(format!(
             "failed to parse server_version_num '{version_str}': {e}"

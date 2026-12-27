@@ -145,12 +145,12 @@ where
         .map_err(PgError)?
         .ok_or_else(|| BackendError::NotFound(instance_id.to_string()))?;
 
-        let history_version: i32 = row.get("history_version");
+        let history_version: i32 = row.try_get("history_version").map_err(PgError)?;
         let data = self
             .fetch_blob(&self.pool, instance_id, history_version)
             .await?;
         let mut snapshot = self.decode(&data)?;
-        snapshot.trace_parent = row.get("trace_parent");
+        snapshot.trace_parent = row.try_get("trace_parent").map_err(PgError)?;
         let outputs = crate::history::fetch_task_outputs(&self.pool, instance_id).await?;
         snapshot.hydrate_task_outputs(outputs);
         Ok(snapshot)
@@ -204,7 +204,13 @@ where
             .await
             .map_err(PgError)?;
 
-        Ok(rows.iter().map(|r| r.get("instance_id")).collect())
+        rows.iter()
+            .map(|r| {
+                r.try_get("instance_id")
+                    .map_err(PgError)
+                    .map_err(BackendError::from)
+            })
+            .collect()
     }
 }
 

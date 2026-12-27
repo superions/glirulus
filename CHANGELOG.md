@@ -14,7 +14,7 @@ and Glirulus follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   security audit workflows (`ci.yml`, `audit.yml`), `deny.toml`, and `SECURITY.md`.
 - Enforced `#![forbid(unsafe_code)]` across all five crates and panic/unwrap/indexing
   clippy denials on `glirulus-persistence` and `glirulus-macros`.
-- Declared explicit MSRV `rust-version = "1.94"` across all five crates and
+- Declared explicit MSRV `rust-version = "1.95"` across all five crates and
   replaced `Duration::from_mins`/`Duration::from_hours` with `Duration::from_secs`.
 
 ## [2.0.0] - 2026-12-26

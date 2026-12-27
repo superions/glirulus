@@ -154,9 +154,13 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
         .fetch_one(&mut *connection)
         .await
         .map_err(PgError)?;
-        if row.get::<String, _>("signal_name") != signal_name
-            || row.get::<chrono::DateTime<chrono::Utc>, _>("accepted_at") != accepted_at
-            || row.get::<Vec<u8>, _>("payload").as_slice() != payload.as_ref()
+        let existing_signal_name: String = row.try_get("signal_name").map_err(PgError)?;
+        let existing_accepted_at: Option<chrono::DateTime<chrono::Utc>> =
+            row.try_get("accepted_at").map_err(PgError)?;
+        let existing_payload: Vec<u8> = row.try_get("payload").map_err(PgError)?;
+        if existing_signal_name != signal_name
+            || existing_accepted_at != Some(accepted_at)
+            || existing_payload.as_slice() != payload.as_ref()
         {
             return Err(BackendError::Backend(
                 "correlated signal identity conflicts".into(),
@@ -179,6 +183,10 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
         accepted_at: chrono::DateTime<chrono::Utc>,
         payload: bytes::Bytes,
     ) -> Result<bool, BackendError> {
+        glirulus_core::validate_instance_id(instance_id)
+            .map_err(|e| BackendError::Backend(e.to_string()))?;
+        glirulus_core::validation::validate_signal_name(signal_name)
+            .map_err(BackendError::Backend)?;
         // Resolve caller authority before locking the snapshot, matching parking
         // and deadline processing rather than reversing their lock order.
         let deadline = self
@@ -307,6 +315,7 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
             return Ok(None);
         };
         let instance_id = snapshot.instance_id.to_string();
+        let mut pending_deadline_changed = false;
         match resolution {
             WaitResolution::Accepted {
                 event_id,
@@ -340,8 +349,10 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
                     position: glirulus_core::snapshot::ExecutionPosition::AtSignal { wake_at, .. },
                     ..
                 } = &mut snapshot.state
+                    && *wake_at != deadline_at
                 {
                     *wake_at = deadline_at;
+                    pending_deadline_changed = true;
                 }
             }
         }
@@ -363,10 +374,14 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
         .await
         .map_err(PgError)?;
         let Some(row) = row else {
+            if pending_deadline_changed {
+                self.save_snapshot_mode(snapshot, false, false, Some(connection))
+                    .await?;
+            }
             return Ok(None);
         };
-        let id: i64 = row.get("id");
-        let payload = bytes::Bytes::from(row.get::<Vec<u8>, _>("payload"));
+        let id: i64 = row.try_get("id").map_err(PgError)?;
+        let payload = bytes::Bytes::from(row.try_get::<Vec<u8>, _>("payload").map_err(PgError)?);
         self.complete_signal_in(connection, snapshot, signal_id, next_task_id, &payload)
             .await?;
         sqlx::query("UPDATE sayiir_workflow_events SET consumed_at=now() WHERE id=$1 AND consumed_at IS NULL")
@@ -379,6 +394,9 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
 
     /// Existing worker polling advances due or buffered waits; no per-instance
     /// task, lease, timer store or additional scheduler owns a parked wait.
+    ///
+    /// Per-row decode, arbitration, and transaction errors are isolated so one
+    /// poison-pill workflow cannot halt `find_available_tasks` across the fleet.
     pub(crate) async fn advance_ready_signal_waits(
         &self,
         limit: usize,
@@ -389,38 +407,87 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let rows = sqlx::query(
-      "SELECT s.instance_id,h.data FROM sayiir_workflow_snapshots s
-       JOIN sayiir_workflow_snapshot_history h ON h.instance_id=s.instance_id AND h.version=s.history_version
-       WHERE s.status='InProgress' AND s.position_kind='AtSignal'
-       AND ($2::bytea[] IS NULL OR s.definition_hash=ANY($2))
-       AND (s.delay_wake_at <= now() OR EXISTS(SELECT 1 FROM sayiir_workflow_events e
-         WHERE e.instance_id=s.instance_id AND e.signal_name=s.signal_name AND e.consumed_at IS NULL))
-       ORDER BY s.updated_at,s.instance_id LIMIT $1",
-    )
-    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-    .bind(eligible)
-    .fetch_all(&self.pool)
-    .await
-    .map_err(PgError)?;
+            "SELECT s.instance_id, h.data
+             FROM sayiir_workflow_snapshots s
+             JOIN sayiir_workflow_snapshot_history h
+               ON h.instance_id = s.instance_id AND h.version = s.history_version
+             WHERE s.status = 'InProgress'
+               AND s.position_kind = 'AtSignal'
+               AND ($2::bytea[] IS NULL OR s.definition_hash = ANY($2))
+               AND NOT EXISTS (
+                   SELECT 1 FROM sayiir_workflow_signals sig
+                   WHERE sig.instance_id = s.instance_id
+                     AND sig.kind IN ('cancel', 'pause')
+               )
+               AND (
+                   s.delay_wake_at <= now()
+                   OR EXISTS (
+                       SELECT 1 FROM sayiir_workflow_events e
+                       WHERE e.instance_id = s.instance_id
+                         AND e.signal_name = s.signal_name
+                         AND e.consumed_at IS NULL
+                   )
+               )
+             ORDER BY s.updated_at, s.instance_id
+             LIMIT $1
+             FOR UPDATE OF s SKIP LOCKED",
+        )
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(eligible)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(PgError)?;
         for row in rows {
-            let instance_id: String = row.get("instance_id");
-            let observed = self.decode(&row.get::<Vec<u8>, _>("data"))?;
-            let Some((signal_name, deadline)) = parked_signal(&observed) else {
-                continue;
-            };
-            let mut tx = self.pool.begin().await.map_err(PgError)?;
-            let resolution = self
-                .arbitrate_wait(&mut tx, &instance_id, &signal_name, deadline)
-                .await?;
-            if let Some((mut snapshot, _)) = self
-                .lock_snapshot_for_mutation(&mut tx, &instance_id)
-                .await?
-            {
-                self.advance_signal_in(&mut tx, &mut snapshot, &signal_name, resolution)
-                    .await?;
+            if let Err(err) = self.advance_one_ready_signal_wait(&row).await {
+                let instance_id = row
+                    .try_get::<String, _>("instance_id")
+                    .unwrap_or_else(|_| "<unknown>".to_string());
+                tracing::warn!(
+                    instance_id = %instance_id,
+                    error = %err,
+                    "skipping ready signal wait after per-row error",
+                );
             }
-            tx.commit().await.map_err(PgError)?;
         }
+        Ok(())
+    }
+
+    async fn advance_one_ready_signal_wait(
+        &self,
+        row: &sqlx::postgres::PgRow,
+    ) -> Result<(), BackendError> {
+        let instance_id: String = row.try_get("instance_id").map_err(PgError)?;
+        let raw_data: Vec<u8> = row.try_get("data").map_err(PgError)?;
+        let observed = self.decode(&raw_data)?;
+        let Some((signal_name, deadline)) = parked_signal(&observed) else {
+            return Ok(());
+        };
+        let mut tx = self.pool.begin().await.map_err(PgError)?;
+        let resolution = self
+            .arbitrate_wait(&mut tx, &instance_id, &signal_name, deadline)
+            .await?;
+        let has_pending_control: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM sayiir_workflow_signals
+                 WHERE instance_id = $1 AND kind IN ('cancel', 'pause')
+             )",
+        )
+        .bind(&instance_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PgError)?;
+        if has_pending_control {
+            tx.commit().await.map_err(PgError)?;
+            return Ok(());
+        }
+        if let Some((mut snapshot, _)) = self
+            .lock_snapshot_for_mutation_skip_locked(&mut tx, &instance_id)
+            .await?
+        {
+            self.advance_signal_in(&mut tx, &mut snapshot, &signal_name, resolution)
+                .await?;
+        }
+        tx.commit().await.map_err(PgError)?;
         Ok(())
     }
 }
@@ -478,11 +545,14 @@ where
         .await
         .map_err(PgError)?;
 
-        Ok(row.map(|r| SignalRequest {
-            reason: r.get("reason"),
-            requested_by: r.get("requested_by"),
-            requested_at: r.get("created_at"),
-        }))
+        match row {
+            Some(r) => Ok(Some(SignalRequest {
+                reason: r.try_get("reason").map_err(PgError)?,
+                requested_by: r.try_get("requested_by").map_err(PgError)?,
+                requested_at: r.try_get("created_at").map_err(PgError)?,
+            })),
+            None => Ok(None),
+        }
     }
 
     #[tracing::instrument(
@@ -650,8 +720,8 @@ where
             return Ok(false);
         }
 
-        let reason: Option<String> = signal_row.get("reason");
-        let requested_by: Option<String> = signal_row.get("requested_by");
+        let reason: Option<String> = signal_row.try_get("reason").map_err(PgError)?;
+        let requested_by: Option<String> = signal_row.try_get("requested_by").map_err(PgError)?;
         snapshot.mark_cancelled(reason, requested_by, interrupted_at_task);
 
         let (data, data_hash) = self.encode_blob(&mut snapshot)?;
@@ -778,8 +848,8 @@ where
             return Ok(false);
         }
 
-        let reason: Option<String> = signal_row.get("reason");
-        let requested_by: Option<String> = signal_row.get("requested_by");
+        let reason: Option<String> = signal_row.try_get("reason").map_err(PgError)?;
+        let requested_by: Option<String> = signal_row.try_get("requested_by").map_err(PgError)?;
         let pause_request = PauseRequest::new(reason, requested_by);
         snapshot.mark_paused(&pause_request);
 
@@ -982,7 +1052,7 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
         .map_err(PgError)?
         .ok_or_else(|| BackendError::NotFound(instance_id.to_string()))?;
 
-        let status: String = row.get("status");
+        let status: String = row.try_get("status").map_err(PgError)?;
         validate_signal_allowed(&status, kind)?;
 
         sqlx::query(

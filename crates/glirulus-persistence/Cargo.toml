@@ -15,7 +15,7 @@
 
 [package]
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 name = "glirulus-persistence"
 version = "2.0.0"
 authors = ["Yacine Bouraoui <ybsoft2011@live.com>"]
@@ -65,8 +65,6 @@ features = [
 ]
 default-features = false
 
-[dependencies.nanoserde]
-version = "0.2"
 
 [dependencies.glirulus-core]
 version = "=2.0.0"

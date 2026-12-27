@@ -1685,3 +1685,146 @@ async fn rejects_unsupported_pg_version() {
         }
     }
 }
+
+#[tokio::test]
+async fn oversized_tags_commit_cleanly_without_pg_notify_error() {
+    let (_c, backend) = setup().await;
+    let mut snap = WorkflowSnapshot::new("wf-big-tags", "test-hash".into());
+    snap.update_position(ExecutionPosition::AtTask {
+        task_id: glirulus_core::TaskId::from("t1"),
+    });
+    // 64 tags * 120 bytes -> valid per validate_task_tags, but > 8000B base64 NOTIFY cap.
+    snap.task_tags = (0..64)
+        .map(|i| format!("tag-{i:02}-{}", "a".repeat(110)))
+        .collect();
+    let before = glirulus_postgres::wakeup_drops_total();
+    backend.save_snapshot(&mut snap).await.unwrap();
+    assert!(glirulus_postgres::wakeup_drops_total() > before);
+    let loaded = backend.load_snapshot("wf-big-tags").await.unwrap();
+    assert_eq!(loaded.task_tags.len(), 64);
+}
+
+#[tokio::test]
+async fn poison_pill_arbitrator_does_not_halt_healthy_signal_waits_and_updates_deadline() {
+    use glirulus_postgres::{WaitArbitrator, WaitFuture, WaitResolution};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MixedArbitrator {
+        pending_calls: Arc<AtomicUsize>,
+    }
+
+    impl WaitArbitrator for MixedArbitrator {
+        fn resolve<'a>(
+            &'a self,
+            _connection: &'a mut sqlx::PgConnection,
+            instance_id: &'a str,
+            _signal_name: &'a str,
+            _observed_deadline: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> WaitFuture<'a> {
+            let id = instance_id.to_string();
+            let pending_calls = Arc::clone(&self.pending_calls);
+            Box::pin(async move {
+                match id.as_str() {
+                    "wf-poison" => Err(BackendError::Backend("simulated arbitrator boom".into())),
+                    "wf-reschedule" => {
+                        pending_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(WaitResolution::Pending {
+                            deadline_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                        })
+                    }
+                    _ => Ok(WaitResolution::Expired),
+                }
+            })
+        }
+    }
+
+    let (_c, backend, pool) = setup_with_pool(DEFAULT_PG_VERSION).await;
+    let pending_calls = Arc::new(AtomicUsize::new(0));
+
+    let past = Some(chrono::Utc::now() - chrono::Duration::seconds(60));
+    seed_snapshot_at_signal(&backend, "wf-poison", "sig-1".into(), "go", None).await;
+    seed_snapshot_at_signal(&backend, "wf-reschedule", "sig-2".into(), "go", None).await;
+    seed_snapshot_at_signal(&backend, "wf-healthy", "sig-3".into(), "go", None).await;
+
+    backend.set_wait_arbitrator(Arc::new(MixedArbitrator {
+        pending_calls: Arc::clone(&pending_calls),
+    }));
+
+    // Force all three due in the past.
+    for id in ["wf-poison", "wf-reschedule", "wf-healthy"] {
+        let mut snap = backend.load_snapshot(id).await.unwrap();
+        if let glirulus_core::snapshot::WorkflowSnapshotState::InProgress {
+            position: ExecutionPosition::AtSignal { wake_at, .. },
+            ..
+        } = &mut snap.state
+        {
+            *wake_at = past;
+        }
+        // Save directly with past deadline without invoking arbitrator again:
+        sqlx::query("UPDATE sayiir_workflow_snapshots SET delay_wake_at = now() - interval '60 seconds' WHERE instance_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    // find_available_tasks must NOT fail despite wf-poison throwing inside arbitrator.
+    let _ = backend
+        .find_available_tasks("w1", 10, Duration::seconds(60), &[])
+        .await
+        .unwrap();
+
+    // Healthy expired workflow progressed to Failed.
+    let healthy = backend.load_snapshot("wf-healthy").await.unwrap();
+    assert!(
+        healthy.state.is_failed(),
+        "expected wf-healthy to expire, got {healthy:?}"
+    );
+
+    // Rescheduled workflow persisted its future delay_wake_at and is not polled again immediately.
+    assert_eq!(pending_calls.load(Ordering::SeqCst), 1);
+    let _ = backend
+        .find_available_tasks("w1", 10, Duration::seconds(60), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        pending_calls.load(Ordering::SeqCst),
+        1,
+        "rescheduled wait should not starve subsequent polls"
+    );
+}
+
+#[tokio::test]
+async fn correlated_event_replay_handles_nullable_accepted_at_without_panic() {
+    let (_c, backend, pool) = setup_with_pool(DEFAULT_PG_VERSION).await;
+    let event_id = "11111111-1111-4111-8111-111111111111";
+    // Insert a legacy/corrupt row with NULL accepted_at and same event_id.
+    sqlx::query(
+        "INSERT INTO sayiir_workflow_events (instance_id, signal_name, event_id, accepted_at, payload)
+         VALUES ($1, $2, $3::text::uuid, NULL, $4)",
+    )
+    .bind("wf-null-accepted")
+    .bind("sig")
+    .bind(event_id)
+    .bind(b"hello".as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    let res = backend
+        .send_correlated_event_in(
+            &mut tx,
+            "wf-null-accepted",
+            "sig",
+            event_id,
+            chrono::Utc::now(),
+            Bytes::from_static(b"hello"),
+        )
+        .await;
+    assert!(
+        res.is_err(),
+        "NULL accepted_at must return a clean conflict error rather than panicking"
+    );
+}

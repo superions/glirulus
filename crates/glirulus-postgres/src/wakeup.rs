@@ -3,7 +3,7 @@
 //! Producers pipeline `pg_notify` into the same statement that writes
 //! the snapshot via [`build_task_ready_payload`] — PG defers delivery
 //! to commit time, so readers never see a wakeup without an underlying
-//! row change. The payload is a nanoserde-encoded [`TaskWakeupHint`]
+//! row change. The payload is a binary-encoded [`TaskWakeupHint`]
 //! wrapped in base64 (PG `NOTIFY` payloads must be valid text). The
 //! hint lets the worker filter at receive time and target the named
 //! task with a one-row eligibility check, skipping the full
@@ -68,19 +68,30 @@ const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(60);
 /// writes the snapshot and gate `pg_notify` on `payload IS NOT NULL`,
 /// so NOTIFY is deferred to the transaction's commit (a rollback
 /// correctly drops the wake) without a separate round-trip.
+/// PostgreSQL `pg_notify` hard payload limit in bytes (strictly `< 8000`).
+const MAX_PG_NOTIFY_PAYLOAD_BYTES: usize = 8000;
+
 pub(crate) fn build_task_ready_payload(
     snapshot: &glirulus_core::snapshot::WorkflowSnapshot,
 ) -> Option<String> {
     let task_id = snapshot.current_task_id()?;
-    Some(
-        TaskWakeupHint {
-            instance_id: snapshot.instance_id.to_string(),
-            task_id: *task_id.as_bytes(),
-            definition_hash: *snapshot.definition_hash.as_bytes(),
-            tags: snapshot.current_task_tags().to_vec(),
-        }
-        .encode(),
-    )
+    let encoded = TaskWakeupHint {
+        instance_id: snapshot.instance_id.to_string(),
+        task_id: *task_id.as_bytes(),
+        definition_hash: *snapshot.definition_hash.as_bytes(),
+        tags: snapshot.current_task_tags().to_vec(),
+    }
+    .encode();
+    if encoded.len() >= MAX_PG_NOTIFY_PAYLOAD_BYTES {
+        WAKEUP_DROPS.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            payload_len = encoded.len(),
+            instance_id = %snapshot.instance_id,
+            "wakeup hint exceeds PostgreSQL 8000-byte NOTIFY cap; dropping hint and falling back to poll",
+        );
+        return None;
+    }
+    Some(encoded)
 }
 
 pub(crate) struct WakeupListener {
@@ -194,7 +205,7 @@ async fn connect_and_listen(
 /// socket failures and replays the LISTEN; `Err` here means recovery is
 /// exhausted. `Break` = exit; `Continue` = caller should reconnect.
 ///
-/// Malformed payloads (base64 decode failure, nanoserde decode failure)
+/// Malformed payloads (base64 decode failure, binary decode failure)
 /// are logged at WARN and skipped — a producer with a mismatched wire
 /// format shouldn't crash the listener.
 async fn recv_until_error(
@@ -224,7 +235,7 @@ async fn recv_until_error(
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
-                        payload = notification.payload(),
+                        payload_len = notification.payload().len(),
                         "wakeup listener: dropping unparseable hint",
                     );
                 }
@@ -250,5 +261,29 @@ async fn sleep_or_break<B: Iterator<Item = Duration>>(
     {
         None => ControlFlow::Break(()),
         Some(()) => ControlFlow::Continue(()),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use glirulus_core::snapshot::{ExecutionPosition, WorkflowSnapshot};
+
+    #[test]
+    fn oversized_tags_drop_wakeup_hint_instead_of_exceeding_pg_notify_cap() {
+        let mut snap = WorkflowSnapshot::new("wf-oversized", "def".into());
+        snap.update_position(ExecutionPosition::AtTask {
+            task_id: "t1".into(),
+        });
+        // 64 tags * 120 bytes > 8000 bytes after base64 encoding
+        snap.task_tags = (0..64)
+            .map(|i| format!("tag-{i:02}-{}", "x".repeat(110)))
+            .collect();
+
+        let before = wakeup_drops_total();
+        let payload = build_task_ready_payload(&snap);
+        assert!(payload.is_none());
+        assert!(wakeup_drops_total() > before);
     }
 }

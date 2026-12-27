@@ -19,13 +19,20 @@ use glirulus_core::task_claim::{AvailableTask, TaskClaim};
 
 /// Wire-side representation of a 32-byte SHA-256 hash.
 ///
-/// The semantic newtypes [`glirulus_core::TaskId`] / [`glirulus_core::DefinitionHash`]
-/// don't cross this boundary as-is (would couple `glirulus-core` to nanoserde).
 /// Producers convert with `*hash.as_bytes()`; consumers wrap back with
 /// `TaskId::from_bytes(field)` / `DefinitionHash::from_bytes(field)`. The
 /// type-system guarantees live on either side of this alias — over the wire
 /// the payload is just 32 raw bytes.
 pub type HashBytes = [u8; 32];
+
+/// Maximum accepted base64 wire payload length (matches PostgreSQL `NOTIFY` 8000-byte limit).
+pub const MAX_WAKEUP_PAYLOAD_BYTES: usize = 8000;
+
+/// Maximum number of tags accepted in a decoded [`TaskWakeupHint`].
+pub const MAX_WAKEUP_TAGS: usize = glirulus_core::validation::MAX_TASK_TAGS;
+
+/// Maximum byte length of a single tag accepted in a decoded [`TaskWakeupHint`].
+pub const MAX_WAKEUP_TAG_LEN: usize = glirulus_core::validation::MAX_TASK_TAG_LEN;
 
 /// Routing-and-eligibility hint a producer attaches to a "task ready"
 /// wakeup. Workers consume it to:
@@ -36,7 +43,7 @@ pub type HashBytes = [u8; 32];
 /// * **Direct-claim** — call [`TaskClaimStore::find_hinted_task`] to skip
 ///   the full `find_available_tasks` scan on the happy path; the producer
 ///   already named the task that just became ready.
-#[derive(Debug, Clone, PartialEq, Eq, nanoserde::SerBin, nanoserde::DeBin)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskWakeupHint {
     /// Workflow instance the task belongs to (user-supplied, human-readable
     /// — *not* a hash; this is the same string the user passes to
@@ -54,52 +61,140 @@ pub struct TaskWakeupHint {
     pub tags: Vec<String>,
 }
 
-/// Wire-format version byte prepended to the nanoserde blob. Bump on
+/// Wire-format version byte prepended to the binary hint blob. Bump on
 /// any breaking change to [`TaskWakeupHint`]'s field layout so decoders
 /// reject payloads they don't understand instead of silently
 /// misparsing them.
 const HINT_WIRE_VERSION: u8 = 2;
 
+fn read_u32_le(input: &mut &[u8], field: &str) -> Result<usize, String> {
+    let Some((head, tail)) = input.split_at_checked(4) else {
+        return Err(format!("truncated {field} length"));
+    };
+    *input = tail;
+    let Ok(bytes) = <[u8; 4]>::try_from(head) else {
+        return Err(format!("truncated {field} length"));
+    };
+    let len = u32::from_le_bytes(bytes);
+    usize::try_from(len).map_err(|_| format!("{field} length overflows platform usize"))
+}
+
+fn read_bounded_str(input: &mut &[u8], field: &str, max_len: usize) -> Result<String, String> {
+    let len = read_u32_le(input, field)?;
+    if len > max_len {
+        return Err(format!("{field} length {len} exceeds maximum {max_len}"));
+    }
+    if len > input.len() {
+        return Err(format!(
+            "{field} length {len} exceeds remaining payload {}",
+            input.len()
+        ));
+    }
+    let Some((raw, tail)) = input.split_at_checked(len) else {
+        return Err(format!("truncated {field} bytes"));
+    };
+    *input = tail;
+    let s = std::str::from_utf8(raw).map_err(|_| format!("invalid utf-8 in {field}"))?;
+    Ok(s.to_owned())
+}
+
+fn read_hash(input: &mut &[u8], field: &str) -> Result<HashBytes, String> {
+    let Some((raw, tail)) = input.split_at_checked(32) else {
+        return Err(format!("truncated {field}"));
+    };
+    *input = tail;
+    <[u8; 32]>::try_from(raw).map_err(|_| format!("truncated {field}"))
+}
+
+fn write_len_prefixed(buf: &mut Vec<u8>, s: &str) {
+    let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
 impl TaskWakeupHint {
     /// Encode to a base64-wrapped binary blob, suitable for any text-only
     /// transport (e.g. PG's `pg_notify` payload).
     ///
-    /// Wire layout: `[version u8][nanoserde SerBin bytes]`. nanoserde
-    /// uses length-prefixed (u64 LE) encoding for strings and `Vec`,
-    /// little-endian for primitives. Typical hint encodes to ~70–100
-    /// bytes raw and ~95–135 bytes base64 — comfortably under PG's
-    /// 8 kB `NOTIFY` payload cap.
+    /// Wire layout (all lengths are little-endian `u32`):
+    /// `[version: u8][instance_id_len][instance_id][task_id: 32B][definition_hash: 32B][tag_count]([tag_len][tag])*`.
+    /// Typical hint encodes to ~75–110 bytes raw and ~100–148 bytes base64 —
+    /// comfortably under PG's 8 kB `NOTIFY` payload cap.
     #[must_use]
     pub fn encode(&self) -> String {
         use base64::Engine;
-        use nanoserde::SerBin;
 
-        let mut buf = Vec::with_capacity(96);
+        let estimated = 1 + 4 + self.instance_id.len() + 32 + 32 + 4 + self.tags.len() * 16;
+        let mut buf = Vec::with_capacity(estimated);
         buf.push(HINT_WIRE_VERSION);
-        self.ser_bin(&mut buf);
+        write_len_prefixed(&mut buf, &self.instance_id);
+        buf.extend_from_slice(&self.task_id);
+        buf.extend_from_slice(&self.definition_hash);
+        let tag_count = u32::try_from(self.tags.len()).unwrap_or(u32::MAX);
+        buf.extend_from_slice(&tag_count.to_le_bytes());
+        for tag in &self.tags {
+            write_len_prefixed(&mut buf, tag);
+        }
         base64::engine::general_purpose::STANDARD_NO_PAD.encode(&buf)
     }
 
     /// Decode from the wire format produced by [`Self::encode`].
     ///
-    /// Returns `Err` with a human-readable reason for any corrupt,
-    /// truncated, or version-mismatched payload. The caller should log
-    /// and treat the failure as a missed wakeup — the fallback poll
-    /// will catch up.
+    /// Strictly validates payload length (`<= 8000` bytes), wire version,
+    /// field bounds, and UTF-8 before allocating. Returns `Err` with a
+    /// human-readable reason for any corrupt, truncated, oversized, or
+    /// version-mismatched payload. The caller should log and treat the
+    /// failure as a missed wakeup — the fallback poll will catch up.
     pub fn decode(payload: &str) -> Result<Self, String> {
         use base64::Engine;
-        use nanoserde::DeBin;
 
+        if payload.len() > MAX_WAKEUP_PAYLOAD_BYTES {
+            return Err(format!(
+                "payload length {} exceeds maximum {MAX_WAKEUP_PAYLOAD_BYTES}",
+                payload.len()
+            ));
+        }
         let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
             .decode(payload)
             .map_err(|e| format!("base64: {e}"))?;
-        let Some((&version, body)) = bytes.split_first() else {
+        let Some((&version, mut body)) = bytes.split_first() else {
             return Err("empty payload".into());
         };
         if version != HINT_WIRE_VERSION {
             return Err(format!("unsupported wire version: {version}"));
         }
-        Self::deserialize_bin(body).map_err(|e| format!("nanoserde: {e}"))
+
+        let instance_id =
+            read_bounded_str(&mut body, "instance_id", glirulus_core::MAX_INSTANCE_ID_LEN)?;
+        let task_id = read_hash(&mut body, "task_id")?;
+        let definition_hash = read_hash(&mut body, "definition_hash")?;
+        let tag_count = read_u32_le(&mut body, "tag_count")?;
+        if tag_count > MAX_WAKEUP_TAGS {
+            return Err(format!(
+                "tag_count {tag_count} exceeds maximum {MAX_WAKEUP_TAGS}"
+            ));
+        }
+        // Each tag requires at least a 4-byte length prefix in the remaining bytes.
+        if tag_count > body.len() / 4 {
+            return Err(format!(
+                "tag_count {tag_count} exceeds remaining payload {}",
+                body.len()
+            ));
+        }
+        let mut tags = Vec::with_capacity(tag_count);
+        for _ in 0..tag_count {
+            tags.push(read_bounded_str(&mut body, "tag", MAX_WAKEUP_TAG_LEN)?);
+        }
+        if !body.is_empty() {
+            return Err(format!("unexpected trailing bytes: {}", body.len()));
+        }
+
+        Ok(Self {
+            instance_id,
+            task_id,
+            definition_hash,
+            tags,
+        })
     }
 }
 
@@ -111,7 +206,7 @@ impl TaskWakeupHint {
     clippy::indexing_slicing
 )]
 mod hint_tests {
-    use super::TaskWakeupHint;
+    use super::{MAX_WAKEUP_PAYLOAD_BYTES, MAX_WAKEUP_TAGS, TaskWakeupHint};
 
     fn sample() -> TaskWakeupHint {
         TaskWakeupHint {
@@ -151,6 +246,40 @@ mod hint_tests {
         let payload = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&buf);
         let err = TaskWakeupHint::decode(&payload).unwrap_err();
         assert!(err.contains("unsupported wire version"));
+    }
+
+    #[test]
+    fn rejects_crafted_12_byte_oom_payload_without_allocating() {
+        use base64::Engine;
+        // Crafted 12-byte payload declaring a huge u32/u64 length prefix right after version byte.
+        let crafted = [2u8, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0, 0, 0];
+        let payload = base64::engine::general_purpose::STANDARD_NO_PAD.encode(crafted);
+        let err = TaskWakeupHint::decode(&payload).unwrap_err();
+        assert!(err.contains("exceeds"));
+    }
+
+    #[test]
+    fn rejects_oversized_base64_payload() {
+        let oversized = "A".repeat(MAX_WAKEUP_PAYLOAD_BYTES + 1);
+        let err = TaskWakeupHint::decode(&oversized).unwrap_err();
+        assert!(err.contains("exceeds maximum"));
+    }
+
+    #[test]
+    fn rejects_excessive_tag_count_and_trailing_bytes() {
+        let mut hint = sample();
+        hint.tags = (0..=MAX_WAKEUP_TAGS).map(|i| format!("t{i}")).collect();
+        let err = TaskWakeupHint::decode(&hint.encode()).unwrap_err();
+        assert!(err.contains("tag_count"));
+
+        use base64::Engine;
+        let mut raw = base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(sample().encode())
+            .unwrap();
+        raw.push(0x00);
+        let with_trailing = base64::engine::general_purpose::STANDARD_NO_PAD.encode(raw);
+        let err = TaskWakeupHint::decode(&with_trailing).unwrap_err();
+        assert!(err.contains("trailing"));
     }
 }
 

@@ -57,6 +57,9 @@ where
         worker_id: &str,
         ttl: Option<Duration>,
     ) -> Result<Option<TaskClaim>, BackendError> {
+        glirulus_core::validate_instance_id(instance_id)
+            .map_err(|e| BackendError::Backend(e.to_string()))?;
+        glirulus_core::validation::validate_worker_id(worker_id).map_err(BackendError::Backend)?;
         let expires_at = ttl.and_then(|d| Utc::now().checked_add_signed(d));
 
         // One round-trip: the conditional INSERT and the
@@ -78,7 +81,7 @@ where
                 WHERE instance_id = $1
             ),
             lock AS (
-                SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 0)) AS got
+                SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 1196181842)) AS got
             ),
             upsert AS (
                 INSERT INTO sayiir_workflow_claims
@@ -145,19 +148,23 @@ where
             .await
             .map_err(PgError)?;
 
-        if let Some(claimed_epoch) = row.get::<Option<i64>, _>("claimed_epoch") {
+        if let Some(claimed_epoch) = row
+            .try_get::<Option<i64>, _>("claimed_epoch")
+            .map_err(PgError)?
+        {
             return Ok(Some(TaskClaim {
                 instance_id: std::sync::Arc::from(instance_id),
                 task_id: *task_id,
                 worker_id: worker_id.to_string(),
                 claimed_at: claimed_epoch.cast_unsigned(),
                 expires_at: row
-                    .get::<Option<i64>, _>("expires_epoch")
+                    .try_get::<Option<i64>, _>("expires_epoch")
+                    .map_err(PgError)?
                     .map(i64::cast_unsigned),
             }));
         }
 
-        if !row.get::<bool, _>("snapshot_exists") {
+        if !row.try_get::<bool, _>("snapshot_exists").map_err(PgError)? {
             return Err(BackendError::NotFound(format!("{instance_id}:{task_id}")));
         }
         Ok(None)
@@ -366,9 +373,9 @@ where
         // every candidate before the match loop touches `completed_tasks`.
         let mut decoded: Vec<WorkflowSnapshot> = Vec::with_capacity(rows.len());
         for row in &rows {
-            let raw: &[u8] = row.get("data");
+            let raw: &[u8] = row.try_get("data").map_err(PgError)?;
             let mut snapshot = self.decode(raw)?;
-            snapshot.trace_parent = row.get("trace_parent");
+            snapshot.trace_parent = row.try_get("trace_parent").map_err(PgError)?;
             decoded.push(snapshot);
         }
         let instance_id_strs: Vec<&str> = decoded.iter().map(|s| s.instance_id.as_ref()).collect();
@@ -512,15 +519,15 @@ where
 
         let Some(row) = row else { return Ok(None) };
 
-        let data: Vec<u8> = row.get("data");
+        let data: Vec<u8> = row.try_get("data").map_err(PgError)?;
         let mut snapshot = self.decode(&data)?;
-        snapshot.trace_parent = row.get("trace_parent");
+        snapshot.trace_parent = row.try_get("trace_parent").map_err(PgError)?;
 
         // Hydrate outputs from the paired arrays. Both arrays come from
         // the same subquery with the same ORDER BY, so positional
         // pairing is safe.
-        let task_ids: Option<Vec<Vec<u8>>> = row.get("task_ids");
-        let task_outputs: Option<Vec<Vec<u8>>> = row.get("task_outputs");
+        let task_ids: Option<Vec<Vec<u8>>> = row.try_get("task_ids").map_err(PgError)?;
+        let task_outputs: Option<Vec<Vec<u8>>> = row.try_get("task_outputs").map_err(PgError)?;
         if let (Some(ids), Some(outs)) = (task_ids, task_outputs) {
             // `Vec`, not `HashMap`: `hydrate_task_outputs` only iterates these.
             let mut outputs = Vec::with_capacity(ids.len());
@@ -585,10 +592,10 @@ fn disambiguate_writeback(
     task_id: &glirulus_core::TaskId,
     worker_id: &str,
 ) -> Result<(), BackendError> {
-    if row.get::<bool, _>("done") {
+    if row.try_get::<bool, _>("done").map_err(PgError)? {
         return Ok(());
     }
-    let owner: Option<String> = row.get("owner");
+    let owner: Option<String> = row.try_get("owner").map_err(PgError)?;
     let Some(owner) = owner else {
         return Err(BackendError::NotFound(format!("{instance_id}:{task_id}")));
     };
@@ -598,7 +605,7 @@ fn disambiguate_writeback(
         )));
     }
     // owner == self: verify the row's task_id matches the request.
-    let current: Option<Vec<u8>> = row.get("current_task_id");
+    let current: Option<Vec<u8>> = row.try_get("current_task_id").map_err(PgError)?;
     match current {
         Some(bytes) if bytes.as_slice() == task_id.as_bytes().as_slice() => Ok(()),
         _ => Err(BackendError::NotFound(format!("{instance_id}:{task_id}"))),
