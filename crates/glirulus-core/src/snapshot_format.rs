@@ -256,6 +256,61 @@ where
 ///
 /// Returns a [`FormatError`] if the envelope is invalid or its codec differs
 /// from `codec`, or the codec's deserialization error if decoding fails.
+/// Default maximum total framed snapshot size in bytes (64 MiB).
+pub const DEFAULT_MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default maximum unframed codec payload size in bytes (64 MiB).
+pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Size bounds enforced by [`decode_framed_with_limits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeLimits {
+    /// Maximum total framed snapshot byte length (including the 6-byte header).
+    pub max_snapshot_bytes: usize,
+    /// Maximum unframed codec payload byte length (excluding the 6-byte header).
+    pub max_payload_bytes: usize,
+}
+
+impl Default for DecodeLimits {
+    fn default() -> Self {
+        Self {
+            max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
+            max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+        }
+    }
+}
+
+/// Error returned when a framed snapshot or payload exceeds configured [`DecodeLimits`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadTooLargeError {
+    /// Label describing which limit was exceeded (`"snapshot"` or `"payload"`).
+    pub kind: &'static str,
+    /// Actual byte length observed.
+    pub size: usize,
+    /// Configured maximum byte length.
+    pub limit: usize,
+}
+
+impl fmt::Display for PayloadTooLargeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "framed {} size {} bytes exceeds maximum allowed {} bytes",
+            self.kind, self.size, self.limit
+        )
+    }
+}
+
+impl core::error::Error for PayloadTooLargeError {}
+
+/// Decode a [`WorkflowSnapshot`](crate::snapshot::WorkflowSnapshot) from a v1-enveloped blob with `codec`,
+/// enforcing [`DecodeLimits::default()`].
+///
+/// # Errors
+///
+/// Returns a [`PayloadTooLargeError`] if the blob exceeds size limits, a
+/// [`FormatError`] if the envelope is invalid or its codec differs from `codec`,
+/// or the codec's deserialization error if decoding fails.
 pub fn decode_framed<C>(
     codec: &C,
     data: &[u8],
@@ -265,7 +320,43 @@ where
         + crate::codec::CodecIdentity
         + crate::codec::sealed::DecodeValue<crate::snapshot::WorkflowSnapshot>,
 {
+    decode_framed_with_limits(codec, data, DecodeLimits::default())
+}
+
+/// Decode a [`WorkflowSnapshot`](crate::snapshot::WorkflowSnapshot) from a v1-enveloped blob with `codec`,
+/// rejecting blobs whose framed or payload byte lengths exceed `limits` before
+/// invoking the underlying codec.
+///
+/// # Errors
+///
+/// Returns a [`PayloadTooLargeError`] if `data` or its payload exceeds `limits`,
+/// a [`FormatError`] if the envelope is invalid or its codec differs from `codec`,
+/// or the codec's deserialization error if decoding fails.
+pub fn decode_framed_with_limits<C>(
+    codec: &C,
+    data: &[u8],
+    limits: DecodeLimits,
+) -> Result<crate::snapshot::WorkflowSnapshot, crate::error::BoxError>
+where
+    C: crate::codec::Decoder
+        + crate::codec::CodecIdentity
+        + crate::codec::sealed::DecodeValue<crate::snapshot::WorkflowSnapshot>,
+{
+    if data.len() > limits.max_snapshot_bytes {
+        return Err(Box::new(PayloadTooLargeError {
+            kind: "snapshot",
+            size: data.len(),
+            limit: limits.max_snapshot_bytes,
+        }));
+    }
     let frame = unframe_snapshot_checked(data, codec.codec_id())?;
+    if frame.payload.len() > limits.max_payload_bytes {
+        return Err(Box::new(PayloadTooLargeError {
+            kind: "payload",
+            size: frame.payload.len(),
+            limit: limits.max_payload_bytes,
+        }));
+    }
     codec.decode(bytes::Bytes::copy_from_slice(frame.payload))
 }
 
@@ -348,6 +439,48 @@ mod tests {
             unframe_snapshot(&framed),
             Err(FormatError::UnsupportedVersion(2))
         );
+    }
+
+    #[test]
+    fn decode_framed_with_limits_rejects_oversized_blobs() {
+        struct DummyCodec;
+        impl crate::codec::Decoder for DummyCodec {}
+        impl crate::codec::CodecIdentity for DummyCodec {
+            fn codec_id(&self) -> CodecId {
+                CodecId::Json
+            }
+        }
+        impl crate::codec::sealed::DecodeValue<crate::snapshot::WorkflowSnapshot> for DummyCodec {
+            fn decode_value(
+                &self,
+                _bytes: bytes::Bytes,
+            ) -> Result<crate::snapshot::WorkflowSnapshot, crate::error::BoxError> {
+                Err("decoder should not be reached for oversized blob".into())
+            }
+        }
+
+        let framed = frame_snapshot(CodecId::Json, &[b'a'; 128]);
+        let err = decode_framed_with_limits(
+            &DummyCodec,
+            &framed,
+            DecodeLimits {
+                max_snapshot_bytes: 64,
+                max_payload_bytes: 256,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("snapshot"));
+
+        let err2 = decode_framed_with_limits(
+            &DummyCodec,
+            &framed,
+            DecodeLimits {
+                max_snapshot_bytes: 256,
+                max_payload_bytes: 64,
+            },
+        )
+        .unwrap_err();
+        assert!(err2.to_string().contains("payload"));
     }
 
     #[test]

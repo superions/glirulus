@@ -1,5 +1,6 @@
 //! Claimed task execution, deadlines, heartbeats, and fenced checkpoint settlement.
 
+use super::branch_selector::encode_typed_branch_checkpoint;
 use super::{ExternalTaskExecutor, ExternalWorkflow, PooledWorker};
 use bytes::Bytes;
 use futures::FutureExt;
@@ -258,6 +259,7 @@ where
             return self
                 .resume_checkpointed_task(
                     &ext_wf.continuation,
+                    None,
                     available_task,
                     &mut snapshot,
                     claim,
@@ -287,6 +289,7 @@ where
             execution_result,
             &ext_wf.continuation,
             &ext_wf.task_index,
+            None,
             available_task,
             &mut snapshot,
             claim,
@@ -306,7 +309,16 @@ where
         cancel_token: CancellationToken,
     ) -> ExecutionOutcome {
         let task_id = available_task.task_id;
-        let input = available_task.input.clone();
+        let input = match Self::resolve_dispatch_input(
+            &ext_wf.continuation,
+            &task_id,
+            available_task,
+            snapshot,
+            None,
+        ) {
+            Ok(bytes) => bytes,
+            Err(e) => return ExecutionOutcome::TaskError(e),
+        };
         let indexed_meta = ext_wf.task_index.get(&task_id);
         let task_name =
             Self::dispatch_task_name(&ext_wf.task_index, Some(&ext_wf.continuation), &task_id)
@@ -383,6 +395,7 @@ where
         outcome: ExecutionOutcome,
         continuation: &WorkflowContinuation,
         task_index: &glirulus_core::TaskIndex,
+        envelope_codec: Option<&dyn EnvelopeCodec>,
         available_task: &AvailableTask,
         snapshot: &mut WorkflowSnapshot,
         claim: ActiveTaskClaim<'_, B>,
@@ -611,6 +624,7 @@ where
             ExecutionOutcome::Success(output, duration) => {
                 self.finish_successful_task(
                     continuation,
+                    envelope_codec,
                     available_task,
                     snapshot,
                     output,
@@ -653,9 +667,11 @@ where
     /// Hold the claim across `commit_task_result`, `resolve_loop_completions`,
     /// and `determine_post_task_status` so no peer worker can steal or race
     /// between intermediate saves and terminal completion.
+    #[allow(clippy::too_many_arguments)]
     async fn finish_successful_task(
         &self,
         continuation: &WorkflowContinuation,
+        envelope_codec: Option<&dyn EnvelopeCodec>,
         available_task: &AvailableTask,
         snapshot: &mut WorkflowSnapshot,
         output: Bytes,
@@ -688,18 +704,32 @@ where
             return Err(e);
         }
 
-        let loop_res = Self::resolve_loop_completions(
-            continuation,
-            snapshot,
-            self.backend.as_ref(),
-            &claim.fenced,
-        )
-        .await;
-        if let Err(e) = loop_res {
+        let control_res = self
+            .resolve_control_completions(continuation, snapshot, envelope_codec, &claim.fenced)
+            .await;
+        if let Err(e) = control_res {
             if is_claim_lost_runtime_err(&e) {
                 self.notify_lease_lost(&available_task.instance_id, available_task.task_id);
                 claim.forget_lost();
                 return Ok(WorkflowStatus::InProgress);
+            }
+            if matches!(
+                e,
+                crate::error::RuntimeError::Workflow(WorkflowError::MaxIterationsExceeded { .. })
+            ) {
+                let err_str = e.to_string();
+                snapshot.mark_failed(err_str.clone());
+                let _ = self
+                    .backend
+                    .save_snapshot_fenced(snapshot, &claim.fenced)
+                    .await;
+                self.notify_task_failed(
+                    &available_task.instance_id,
+                    available_task.task_id,
+                    &err_str,
+                    false,
+                );
+                self.notify_workflow_terminal(&available_task.instance_id, SnapshotStatus::Failed);
             }
             claim.release_quietly().await;
             return Err(e);
@@ -846,6 +876,7 @@ where
             return self
                 .resume_checkpointed_task(
                     workflow.continuation(),
+                    Some(workflow.codec().as_ref()),
                     &available_task,
                     &mut snapshot,
                     claim,
@@ -902,27 +933,18 @@ where
         let continuation = workflow.continuation();
         let task_index = workflow.task_index();
         let task_id = available_task.task_id;
-        let input = match Self::find_fork_branches_for_join(continuation, &task_id) {
-            Some(branches) => {
-                let build = || -> Result<Bytes, crate::error::RuntimeError> {
-                    let mut results = Vec::with_capacity(branches.len());
-                    for branch in branches {
-                        let branch_name = branch.id().to_string();
-                        let terminal_tid = glirulus_core::TaskId::from(branch.terminal_task_id());
-                        let output = snapshot
-                            .get_task_result_bytes(&terminal_tid)
-                            .ok_or_else(|| WorkflowError::TaskNotFound(branch_name.clone()))?;
-                        results.push((branch_name, output));
-                    }
-                    crate::execution::serialize_branch_results(&results, workflow.codec().as_ref())
-                };
-                match build() {
-                    Ok(bytes) => bytes,
-                    Err(e) => return ExecutionOutcome::TaskError(e),
-                }
-            }
-            None => available_task.input.clone(),
+        let input = match Self::resolve_dispatch_input(
+            continuation,
+            &task_id,
+            available_task,
+            snapshot,
+            Some(workflow.codec().as_ref()),
+        ) {
+            Ok(bytes) => bytes,
+            Err(e) => return ExecutionOutcome::TaskError(e),
         };
+        let typed_branch_id = Self::find_branch_node_id(continuation, &task_id).map(str::to_owned);
+        let pre_branch_input = typed_branch_id.as_ref().map(|_| input.clone());
         let indexed_meta = task_index.get(&task_id);
         let task_name: Arc<str> =
             indexed_meta.map_or_else(|| Arc::from(task_id.to_hex()), |m| Arc::clone(m.name()));
@@ -980,7 +1002,19 @@ where
             Err(HeartbeatAbort::LeaseLost(lease_err)) => ExecutionOutcome::LeaseLost(lease_err),
             Ok(Err(panic_payload)) => ExecutionOutcome::Panic(panic_payload),
             Ok(Ok(Err(e))) => ExecutionOutcome::TaskError(e),
-            Ok(Ok(Ok(output))) => ExecutionOutcome::Success(output, started_at.elapsed()),
+            Ok(Ok(Ok(output))) => {
+                if let (Some(_branch_id), Some(orig_input)) = (typed_branch_id, pre_branch_input) {
+                    match workflow.codec().decode_string(&output) {
+                        Ok(key) => {
+                            let checkpoint = encode_typed_branch_checkpoint(&key, &orig_input);
+                            ExecutionOutcome::Success(checkpoint, started_at.elapsed())
+                        }
+                        Err(e) => ExecutionOutcome::TaskError(e.into()),
+                    }
+                } else {
+                    ExecutionOutcome::Success(output, started_at.elapsed())
+                }
+            }
         }
     }
 
@@ -1053,6 +1087,7 @@ where
             outcome,
             workflow.continuation(),
             workflow.task_index(),
+            Some(workflow.codec().as_ref()),
             available_task,
             snapshot,
             claim,
@@ -1304,6 +1339,7 @@ where
     async fn resume_checkpointed_task(
         &self,
         continuation: &WorkflowContinuation,
+        envelope_codec: Option<&dyn EnvelopeCodec>,
         available_task: &AvailableTask,
         snapshot: &mut WorkflowSnapshot,
         claim: ActiveTaskClaim<'_, B>,
@@ -1314,6 +1350,7 @@ where
             .ok_or_else(|| WorkflowError::TaskNotFound(available_task.task_id.to_hex()))?;
         self.finish_successful_task(
             continuation,
+            envelope_codec,
             available_task,
             snapshot,
             output,
@@ -1339,7 +1376,7 @@ where
             "Task completed"
         );
 
-        Self::update_position_after_task(continuation, &available_task.task_id, snapshot)?;
+        self.update_position_after_task(continuation, &available_task.task_id, snapshot)?;
         #[cfg(feature = "otel")]
         {
             snapshot.trace_parent = crate::trace_context::current_trace_parent();
@@ -1442,13 +1479,14 @@ where
             return Ok(self.load_paused_status(&available_task.instance_id).await);
         }
 
-        if Self::is_workflow_complete(continuation, snapshot) {
+        if self.is_workflow_complete(continuation, snapshot) {
             tracing::info!(
                 instance_id = %available_task.instance_id,
                 task_id = %available_task.task_id,
                 "Workflow complete"
             );
-            snapshot.mark_completed(output);
+            let final_output = snapshot.get_last_task_output().unwrap_or(output);
+            snapshot.mark_completed(final_output);
             self.backend
                 .save_snapshot_fenced(snapshot, &claim.fenced)
                 .await?;

@@ -96,6 +96,7 @@ impl TaskIndex {
                     crate::workflow::NodeKind::Task
                         | crate::workflow::NodeKind::Delay
                         | crate::workflow::NodeKind::AwaitSignal
+                        | crate::workflow::NodeKind::Branch
                 )
             })
             .map(|n| {

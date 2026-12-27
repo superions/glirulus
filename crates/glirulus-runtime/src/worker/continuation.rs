@@ -1,8 +1,10 @@
-//! Worker continuation lookup, dispatch positioning and checkpoint progression.
+//! Worker continuation lookup, dispatch positioning, control-flow resolution,
+//! and checkpoint progression.
 
-use super::PooledWorker;
+use super::branch_selector::{decode_typed_branch_checkpoint, encode_typed_branch_checkpoint};
+use super::{BranchSelection, PooledWorker};
 use bytes::Bytes;
-use glirulus_core::codec::LoopDecision;
+use glirulus_core::codec::{EnvelopeCodec, LoopDecision};
 use glirulus_core::error::{CodecError, WorkflowError};
 use glirulus_core::snapshot::{ExecutionPosition, TaskHint, WorkflowSnapshot};
 use glirulus_core::task_claim::AvailableTask;
@@ -11,12 +13,28 @@ use glirulus_persistence::{PersistentBackend, TaskClaimStore};
 use std::pin::Pin;
 use std::sync::Arc;
 
+enum ForkInputSource {
+    InitialInput,
+    TaskOutput(glirulus_core::TaskId),
+}
+
+/// Internal snapshot task-result key storing `again_value` between loop iterations.
+pub(super) fn loop_iter_input_id(loop_id: &str) -> glirulus_core::TaskId {
+    glirulus_core::TaskId::from(format!("{loop_id}::glirulus_loop_input").as_str())
+}
+
+/// Internal snapshot task-result key preserving the selected branch routing key even after
+/// the branch node's primary result is finalized to a `BranchEnvelope`.
+pub(super) fn branch_selection_id(branch_id: &str) -> glirulus_core::TaskId {
+    glirulus_core::TaskId::from(format!("{branch_id}::glirulus_branch_selection").as_str())
+}
+
 impl<B> PooledWorker<B>
 where
     B: PersistentBackend + TaskClaimStore + 'static,
 {
-    /// Core 1.0's index omits Branch selectors. The external executor dispatches
-    /// them by name, so only that path supplies its retained continuation.
+    /// Resolve a task or branch node's human-readable name from `task_index`
+    /// (falling back to walking `continuation` if provided).
     pub(super) fn dispatch_task_name(
         task_index: &glirulus_core::TaskIndex,
         continuation: Option<&WorkflowContinuation>,
@@ -73,12 +91,7 @@ where
     }
 
     /// If `task_id` is the entry task of a `Fork`'s join continuation,
-    /// return the slice of branches whose outputs feed the join. The
-    /// `PooledWorker` dispatches each task with `available_task.input`
-    /// set to the previous task's output — for a join, that's just one
-    /// branch's output, not the `NamedBranchResults` the join body
-    /// expects. Callers use this to rebuild the join input from
-    /// `snapshot.completed_tasks` before invoking the join task.
+    /// return the slice of branches whose outputs feed the join.
     pub(super) fn find_fork_branches_for_join<'a>(
         continuation: &'a WorkflowContinuation,
         task_id: &glirulus_core::TaskId,
@@ -140,6 +153,264 @@ where
         }
     }
 
+    /// Resolve the input bytes for `task_id` before dispatch, handling:
+    /// 1. `Fork` join (assembling `NamedBranchResults` when `envelope_codec` is available),
+    /// 2. `Fork` branch entry (preserving the pre-fork input across all branches),
+    /// 3. Typed `Branch` chosen arm entry (preserving the pre-branch input),
+    /// 4. `Loop` body re-entry (passing `again_value` from the previous iteration),
+    /// 5. Fallback to `available_task.input`.
+    pub(super) fn resolve_dispatch_input(
+        continuation: &WorkflowContinuation,
+        task_id: &glirulus_core::TaskId,
+        available_task: &AvailableTask,
+        snapshot: &WorkflowSnapshot,
+        envelope_codec: Option<&dyn EnvelopeCodec>,
+    ) -> Result<Bytes, crate::error::RuntimeError> {
+        if let Some(codec) = envelope_codec
+            && let Some(branches) = Self::find_fork_branches_for_join(continuation, task_id)
+        {
+            let mut results = Vec::with_capacity(branches.len());
+            for branch in branches {
+                let branch_name = branch.id().to_string();
+                let terminal_tid = glirulus_core::TaskId::from(branch.terminal_task_id());
+                let output = snapshot
+                    .get_task_result_bytes(&terminal_tid)
+                    .ok_or_else(|| WorkflowError::TaskNotFound(branch_name.clone()))?;
+                results.push((branch_name, output));
+            }
+            return crate::execution::serialize_branch_results(&results, codec);
+        }
+
+        if let Some(loop_id) = Self::find_loop_id_for_body_entry(continuation, task_id)
+            && let Some(iter_input) = snapshot.get_task_result_bytes(&loop_iter_input_id(loop_id))
+        {
+            return Ok(iter_input);
+        }
+
+        if let Some(branch_id) = Self::find_branch_id_for_arm_entry(continuation, task_id)
+            && let Some(branch_payload) =
+                snapshot.get_task_result_bytes(&glirulus_core::TaskId::from(branch_id))
+            && let Some((_, orig_input)) = decode_typed_branch_checkpoint(&branch_payload)
+        {
+            return Ok(Bytes::copy_from_slice(orig_input));
+        }
+
+        if let Some(source) = Self::find_fork_predecessor_output_id(continuation, task_id, None) {
+            match source {
+                ForkInputSource::TaskOutput(pred_tid) => {
+                    if let Some(pre_fork) = snapshot.get_task_result_bytes(&pred_tid) {
+                        return Ok(pre_fork);
+                    }
+                }
+                ForkInputSource::InitialInput => {
+                    if let Some(init) = snapshot.initial_input.clone() {
+                        return Ok(init);
+                    }
+                }
+            }
+        }
+
+        Ok(available_task.input.clone())
+    }
+
+    /// Return `Some(pred_task_id)` if `task_id` is the entry task of any branch
+    /// of a `Fork`, where `pred_task_id` is `None` for a root `Fork` (use
+    /// `snapshot.initial_input`) or `Some(tid)` for the durable output node ID
+    /// of the predecessor feeding into the `Fork`.
+    fn find_fork_predecessor_output_id(
+        continuation: &WorkflowContinuation,
+        task_id: &glirulus_core::TaskId,
+        predecessor: Option<glirulus_core::TaskId>,
+    ) -> Option<ForkInputSource> {
+        match continuation {
+            WorkflowContinuation::Fork { branches, join, .. } => {
+                for branch in branches {
+                    if glirulus_core::TaskId::from(branch.first_task_id()) == *task_id {
+                        return Some(
+                            predecessor
+                                .map_or(ForkInputSource::InitialInput, ForkInputSource::TaskOutput),
+                        );
+                    }
+                    if let Some(found) =
+                        Self::find_fork_predecessor_output_id(branch, task_id, predecessor)
+                    {
+                        return Some(found);
+                    }
+                }
+                join.as_deref()
+                    .and_then(|j| Self::find_fork_predecessor_output_id(j, task_id, None))
+            }
+            WorkflowContinuation::Task { id, next, .. }
+            | WorkflowContinuation::Delay { id, next, .. }
+            | WorkflowContinuation::AwaitSignal { id, next, .. } => {
+                let pred = Some(glirulus_core::TaskId::from(id.as_str()));
+                next.as_deref()
+                    .and_then(|n| Self::find_fork_predecessor_output_id(n, task_id, pred))
+            }
+            WorkflowContinuation::Branch {
+                id,
+                branches,
+                default,
+                next,
+                ..
+            } => {
+                for b in branches.values() {
+                    if let Some(found) =
+                        Self::find_fork_predecessor_output_id(b, task_id, predecessor)
+                    {
+                        return Some(found);
+                    }
+                }
+                if let Some(d) = default
+                    && let Some(found) =
+                        Self::find_fork_predecessor_output_id(d, task_id, predecessor)
+                {
+                    return Some(found);
+                }
+                let pred = Some(glirulus_core::TaskId::from(id.as_str()));
+                next.as_deref()
+                    .and_then(|n| Self::find_fork_predecessor_output_id(n, task_id, pred))
+            }
+            WorkflowContinuation::Loop { id, body, next, .. } => {
+                Self::find_fork_predecessor_output_id(body, task_id, predecessor).or_else(|| {
+                    let pred = Some(glirulus_core::TaskId::from(id.as_str()));
+                    next.as_deref()
+                        .and_then(|n| Self::find_fork_predecessor_output_id(n, task_id, pred))
+                })
+            }
+            WorkflowContinuation::ChildWorkflow { id, child, next } => {
+                Self::find_fork_predecessor_output_id(child, task_id, predecessor).or_else(|| {
+                    let pred = Some(glirulus_core::TaskId::from(id.as_str()));
+                    next.as_deref()
+                        .and_then(|n| Self::find_fork_predecessor_output_id(n, task_id, pred))
+                })
+            }
+        }
+    }
+
+    /// Return `branch_id` if `task_id` is the entry task of any arm (or default) of a `Branch`.
+    fn find_branch_id_for_arm_entry<'a>(
+        continuation: &'a WorkflowContinuation,
+        task_id: &glirulus_core::TaskId,
+    ) -> Option<&'a str> {
+        match continuation {
+            WorkflowContinuation::Branch {
+                id,
+                branches,
+                default,
+                next,
+                ..
+            } => {
+                for b in branches.values() {
+                    if glirulus_core::TaskId::from(b.first_task_id()) == *task_id {
+                        return Some(id.as_str());
+                    }
+                    if let Some(found) = Self::find_branch_id_for_arm_entry(b, task_id) {
+                        return Some(found);
+                    }
+                }
+                if let Some(d) = default {
+                    if glirulus_core::TaskId::from(d.first_task_id()) == *task_id {
+                        return Some(id.as_str());
+                    }
+                    if let Some(found) = Self::find_branch_id_for_arm_entry(d, task_id) {
+                        return Some(found);
+                    }
+                }
+                next.as_deref()
+                    .and_then(|n| Self::find_branch_id_for_arm_entry(n, task_id))
+            }
+            WorkflowContinuation::Task { next, .. }
+            | WorkflowContinuation::Delay { next, .. }
+            | WorkflowContinuation::AwaitSignal { next, .. } => next
+                .as_deref()
+                .and_then(|n| Self::find_branch_id_for_arm_entry(n, task_id)),
+            WorkflowContinuation::Fork { branches, join, .. } => branches
+                .iter()
+                .find_map(|b| Self::find_branch_id_for_arm_entry(b, task_id))
+                .or_else(|| {
+                    join.as_deref()
+                        .and_then(|j| Self::find_branch_id_for_arm_entry(j, task_id))
+                }),
+            WorkflowContinuation::Loop { body, next, .. } => {
+                Self::find_branch_id_for_arm_entry(body, task_id).or_else(|| {
+                    next.as_deref()
+                        .and_then(|n| Self::find_branch_id_for_arm_entry(n, task_id))
+                })
+            }
+            WorkflowContinuation::ChildWorkflow { child, next, .. } => {
+                Self::find_branch_id_for_arm_entry(child, task_id).or_else(|| {
+                    next.as_deref()
+                        .and_then(|n| Self::find_branch_id_for_arm_entry(n, task_id))
+                })
+            }
+        }
+    }
+
+    /// Return `loop_id` if `task_id` is the entry task of a `Loop`'s body.
+    fn find_loop_id_for_body_entry<'a>(
+        continuation: &'a WorkflowContinuation,
+        task_id: &glirulus_core::TaskId,
+    ) -> Option<&'a str> {
+        match continuation {
+            WorkflowContinuation::Loop { id, body, next, .. } => {
+                if glirulus_core::TaskId::from(body.first_task_id()) == *task_id {
+                    return Some(id.as_str());
+                }
+                Self::find_loop_id_for_body_entry(body, task_id).or_else(|| {
+                    next.as_deref()
+                        .and_then(|n| Self::find_loop_id_for_body_entry(n, task_id))
+                })
+            }
+            WorkflowContinuation::Task { next, .. }
+            | WorkflowContinuation::Delay { next, .. }
+            | WorkflowContinuation::AwaitSignal { next, .. } => next
+                .as_deref()
+                .and_then(|n| Self::find_loop_id_for_body_entry(n, task_id)),
+            WorkflowContinuation::Fork { branches, join, .. } => branches
+                .iter()
+                .find_map(|b| Self::find_loop_id_for_body_entry(b, task_id))
+                .or_else(|| {
+                    join.as_deref()
+                        .and_then(|j| Self::find_loop_id_for_body_entry(j, task_id))
+                }),
+            WorkflowContinuation::Branch {
+                branches,
+                default,
+                next,
+                ..
+            } => branches
+                .values()
+                .find_map(|b| Self::find_loop_id_for_body_entry(b, task_id))
+                .or_else(|| {
+                    default
+                        .as_deref()
+                        .and_then(|d| Self::find_loop_id_for_body_entry(d, task_id))
+                })
+                .or_else(|| {
+                    next.as_deref()
+                        .and_then(|n| Self::find_loop_id_for_body_entry(n, task_id))
+                }),
+            WorkflowContinuation::ChildWorkflow { child, next, .. } => {
+                Self::find_loop_id_for_body_entry(child, task_id).or_else(|| {
+                    next.as_deref()
+                        .and_then(|n| Self::find_loop_id_for_body_entry(n, task_id))
+                })
+            }
+        }
+    }
+
+    /// Return the branch node ID string if `task_id` matches a `Branch` node directly.
+    pub(super) fn find_branch_node_id<'a>(
+        continuation: &'a WorkflowContinuation,
+        task_id: &glirulus_core::TaskId,
+    ) -> Option<&'a str> {
+        match Self::find_continuation(continuation, task_id) {
+            Some(WorkflowContinuation::Branch { id, .. }) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
     /// A persisted signal/delay advancement names its next node by ID. If that
     /// head is another control node, park it under the normal dispatch claim;
     /// it has no task body and must never reach the external task executor.
@@ -161,7 +432,7 @@ where
     }
 
     /// Locate a dispatchable task/control head without choosing a Branch arm.
-    fn find_continuation<'a>(
+    pub(super) fn find_continuation<'a>(
         continuation: &'a WorkflowContinuation,
         task_id: &glirulus_core::TaskId,
     ) -> Option<&'a WorkflowContinuation> {
@@ -228,8 +499,8 @@ where
         Self::find_continuation(continuation, task_id).is_some()
     }
 
-    /// Execute a task by ID from the workflow continuation (iterative, no boxing).
-    #[allow(clippy::manual_async_fn)]
+    /// Execute a task or typed `Branch` key function by ID from the workflow continuation.
+    #[allow(clippy::manual_async_fn, clippy::too_many_lines)]
     pub(super) fn execute_task_by_id<'a>(
         continuation: &'a WorkflowContinuation,
         task_id: &'a str,
@@ -257,7 +528,6 @@ where
                     }
                     WorkflowContinuation::Delay { next, .. }
                     | WorkflowContinuation::AwaitSignal { next, .. } => {
-                        // Skip over delay/signal nodes when searching for a task
                         if let Some(next_cont) = next {
                             current = next_cont;
                         } else {
@@ -265,7 +535,6 @@ where
                         }
                     }
                     WorkflowContinuation::Fork { branches, join, .. } => {
-                        // Check branches
                         let mut found_in_branch = false;
                         for branch in branches {
                             if Self::find_task_id_in_continuation(branch, task_id) {
@@ -277,7 +546,6 @@ where
                         if found_in_branch {
                             continue;
                         }
-                        // Check join
                         if let Some(join_cont) = join {
                             current = join_cont;
                         } else {
@@ -285,12 +553,20 @@ where
                         }
                     }
                     WorkflowContinuation::Branch {
+                        id,
+                        key_fn,
                         branches,
                         default,
                         next,
-                        ..
                     } => {
-                        // Search branch sub-continuations for the task
+                        if glirulus_core::TaskId::from(id.as_str()) == *task_id {
+                            let key_fn = key_fn.as_ref().ok_or_else(|| {
+                                WorkflowError::TaskNotImplemented(
+                                    glirulus_core::workflow::key_fn_id(id),
+                                )
+                            })?;
+                            return Ok(key_fn.run(input).await?);
+                        }
                         let mut found = false;
                         for branch_cont in branches.values() {
                             if Self::find_task_id_in_continuation(branch_cont, task_id) {
@@ -342,14 +618,7 @@ where
     }
 
     /// Set the snapshot's execution position to reflect "execution is now at
-    /// the head of `cont`".
-    ///
-    /// For Task heads (and Branch / Fork / Loop / `ChildWorkflow` which all
-    /// start with a Task-shaped node), set `AtTask(first_task_hint)`. For
-    /// `Delay` / `AwaitSignal` heads, enter the corresponding park state
-    /// directly — using `first_task_hint(...).id` would name the Delay or
-    /// Signal node itself, but `execute_task_by_id` skips past those when
-    /// dispatching, so the worker would loop on a phantom task ID.
+    /// the head of `cont`", preserving pre-fork input when entering a `Fork`.
     fn set_position_at(
         cont: &WorkflowContinuation,
         snapshot: &mut WorkflowSnapshot,
@@ -361,9 +630,6 @@ where
                 let entered_at = chrono::Utc::now();
                 let next_hint = next.as_deref().map(WorkflowContinuation::first_task_hint);
                 let next_task_id = next_hint.as_ref().map(|h| h.id);
-                // Update task_priority/task_tags so backends advancing
-                // AtDelay -> AtTask inherit the next task's routing hints
-                // (mirrors save_park_checkpoint).
                 snapshot.set_task_hint(next_hint.as_ref().unwrap_or(&TaskHint::default()));
                 let delay_id = glirulus_core::TaskId::from(id.as_str());
                 snapshot.update_position(ExecutionPosition::AtDelay {
@@ -372,11 +638,6 @@ where
                     wake_at,
                     next_task_id,
                 });
-                // Mirror the executor's behaviour when it parks at a delay:
-                // mark the delay node as completed with the passthrough input
-                // (which is the *last* completed task's output, sitting at the
-                // top of `completed_tasks`) so downstream nodes see the same
-                // continuous output chain.
                 let passthrough = snapshot.get_last_task_output().unwrap_or_default();
                 snapshot.mark_task_completed(delay_id, passthrough);
             }
@@ -389,9 +650,6 @@ where
                 let wake_at = compute_signal_timeout(timeout.as_ref());
                 let next_hint = next.as_deref().map(WorkflowContinuation::first_task_hint);
                 let next_task_id = next_hint.as_ref().map(|h| h.id);
-                // Update task_priority/task_tags so backends advancing
-                // AtSignal -> AtTask inherit the next task's routing hints
-                // (mirrors save_park_checkpoint).
                 snapshot.set_task_hint(next_hint.as_ref().unwrap_or(&TaskHint::default()));
                 snapshot.update_position(ExecutionPosition::AtSignal {
                     signal_id: glirulus_core::TaskId::from(id.as_str()),
@@ -411,6 +669,7 @@ where
 
     /// Update execution position after a task completes.
     pub(super) fn update_position_after_task(
+        &self,
         continuation: &WorkflowContinuation,
         completed_task_id: &glirulus_core::TaskId,
         snapshot: &mut WorkflowSnapshot,
@@ -424,28 +683,17 @@ where
                         Self::set_position_at(next_cont, snapshot)?;
                     }
                 } else if let Some(next_cont) = next {
-                    Self::update_position_after_task(next_cont, completed_task_id, snapshot)?;
+                    self.update_position_after_task(next_cont, completed_task_id, snapshot)?;
                 }
             }
             WorkflowContinuation::Fork { branches, join, .. } => {
-                // First let recursion advance position WITHIN a branch (for
-                // multi-task branch chains) or within the join continuation.
                 for branch in branches {
-                    Self::update_position_after_task(branch, completed_task_id, snapshot)?;
+                    self.update_position_after_task(branch, completed_task_id, snapshot)?;
                 }
                 if let Some(join_cont) = join {
-                    Self::update_position_after_task(join_cont, completed_task_id, snapshot)?;
+                    self.update_position_after_task(join_cont, completed_task_id, snapshot)?;
                 }
 
-                // If recursion didn't move the position off the just-completed
-                // task, we finished a branch's terminal node — the inner Task
-                // arm has no `next` to advance to. Drive the fork forward at
-                // this level: pick the next branch that hasn't started, or
-                // step into the join when every branch is done. Without this
-                // step, single-Task branches (the common fan-out shape) leave
-                // the snapshot pinned to `AtTask(branch_n)` forever and the
-                // next dispatch just re-discovers the same already-completed
-                // task — workflow stalls indefinitely.
                 let still_at_completed = snapshot
                     .current_task_id()
                     .is_some_and(|c| c == *completed_task_id);
@@ -453,21 +701,16 @@ where
                     return Ok(());
                 }
 
-                // Sequential branch execution: the first branch whose entry
-                // task has no result yet is where we resume. Matches
-                // `collect_cached_branches`' lookup so the two views of "branch
-                // is done" stay in sync.
                 for branch in branches {
-                    let first_tid = glirulus_core::TaskId::from(branch.first_task_id());
-                    if snapshot.get_task_result(&first_tid).is_none() {
-                        Self::set_position_at(branch, snapshot)?;
-                        return Ok(());
+                    if !self.is_workflow_complete(branch, snapshot) {
+                        let first_tid = glirulus_core::TaskId::from(branch.first_task_id());
+                        if snapshot.get_task_result(&first_tid).is_none() {
+                            Self::set_position_at(branch, snapshot)?;
+                            return Ok(());
+                        }
                     }
                 }
 
-                // Every branch finished — advance to the join. If the fork has
-                // no join, leave the position at the last completed task and
-                // let `is_workflow_complete` mark the workflow done.
                 if let Some(join_cont) = join {
                     Self::set_position_at(join_cont, snapshot)?;
                 }
@@ -480,15 +723,17 @@ where
                 ..
             } => {
                 let branch_id = glirulus_core::TaskId::from(id.as_str());
-                if snapshot.get_task_result(&branch_id).is_some() {
+                if snapshot.get_task_result(&branch_id).is_some()
+                    || snapshot.get_task_result(&branch_selection_id(id)).is_some()
+                {
                     let Some(chosen) =
-                        Self::chosen_branch(id, branches, default.as_deref(), snapshot)?
+                        self.chosen_branch(id, branches, default.as_deref(), snapshot)?
                     else {
                         if let Some(next_cont) = next {
                             if branch_id == *completed_task_id {
                                 Self::set_position_at(next_cont, snapshot)?;
                             } else {
-                                Self::update_position_after_task(
+                                self.update_position_after_task(
                                     next_cont,
                                     completed_task_id,
                                     snapshot,
@@ -500,52 +745,53 @@ where
                     if branch_id == *completed_task_id {
                         Self::set_position_at(chosen, snapshot)?;
                     } else if Self::find_task_id_in_continuation(chosen, completed_task_id) {
-                        Self::update_position_after_task(chosen, completed_task_id, snapshot)?;
-                        if Self::is_workflow_complete(chosen, snapshot)
+                        self.update_position_after_task(chosen, completed_task_id, snapshot)?;
+                        if self.is_workflow_complete(chosen, snapshot)
                             && let Some(next_cont) = next
                         {
                             Self::set_position_at(next_cont, snapshot)?;
                         }
                     } else if let Some(next_cont) = next {
-                        Self::update_position_after_task(next_cont, completed_task_id, snapshot)?;
+                        self.update_position_after_task(next_cont, completed_task_id, snapshot)?;
                     }
                 }
             }
             WorkflowContinuation::Loop { body, next, .. } => {
-                Self::update_position_after_task(body, completed_task_id, snapshot)?;
+                self.update_position_after_task(body, completed_task_id, snapshot)?;
                 if let Some(next_cont) = next {
-                    Self::update_position_after_task(next_cont, completed_task_id, snapshot)?;
+                    self.update_position_after_task(next_cont, completed_task_id, snapshot)?;
                 }
             }
             WorkflowContinuation::ChildWorkflow { child, next, .. } => {
-                Self::update_position_after_task(child, completed_task_id, snapshot)?;
+                self.update_position_after_task(child, completed_task_id, snapshot)?;
                 if let Some(next_cont) = next {
-                    Self::update_position_after_task(next_cont, completed_task_id, snapshot)?;
+                    self.update_position_after_task(next_cont, completed_task_id, snapshot)?;
                 }
             }
         }
         Ok(())
     }
 
-    /// Walk the continuation tree and resolve any Loop nodes whose body has
-    /// completed. When the terminal body task's output decodes to
-    /// `LoopDecision::Done`, the loop node is marked as completed in the
-    /// snapshot. For `Again`, body task results are cleared and the iteration
-    /// counter is advanced so the body becomes available for re-execution.
-    pub(super) async fn resolve_loop_completions(
+    /// Walk the continuation tree bottom-up and resolve completed control-flow
+    /// nodes (`Loop`, typed `Branch`, `ChildWorkflow`, and enclosing `Fork`
+    /// advancement) under the active fenced claim.
+    pub(super) async fn resolve_control_completions(
+        &self,
         continuation: &WorkflowContinuation,
         snapshot: &mut WorkflowSnapshot,
-        backend: &B,
+        envelope_codec: Option<&dyn EnvelopeCodec>,
         claim: &glirulus_core::task_claim::FencedTaskClaim,
     ) -> Result<(), crate::error::RuntimeError> {
-        Self::resolve_loops_recursive(continuation, snapshot, backend, claim).await
+        self.resolve_controls_recursive(continuation, snapshot, envelope_codec, claim)
+            .await
     }
 
     #[allow(clippy::too_many_lines)]
-    fn resolve_loops_recursive<'a>(
+    fn resolve_controls_recursive<'a>(
+        &'a self,
         continuation: &'a WorkflowContinuation,
         snapshot: &'a mut WorkflowSnapshot,
-        backend: &'a B,
+        envelope_codec: Option<&'a dyn EnvelopeCodec>,
         claim: &'a glirulus_core::task_claim::FencedTaskClaim,
     ) -> Pin<
         Box<dyn std::future::Future<Output = Result<(), crate::error::RuntimeError>> + Send + 'a>,
@@ -559,65 +805,70 @@ where
                     on_max,
                     next,
                 } => {
-                    // Only resolve if the loop isn't already marked complete.
-                    if snapshot
-                        .get_task_result(&glirulus_core::TaskId::from(id))
-                        .is_none()
-                    {
-                        let terminal_id = body.terminal_task_id();
-                        if let Some(result) =
-                            snapshot.get_task_result(&glirulus_core::TaskId::from(terminal_id))
-                        {
+                    // Resolve inner control nodes inside the loop body first.
+                    self.resolve_controls_recursive(body, snapshot, envelope_codec, claim)
+                        .await?;
+
+                    let loop_id = glirulus_core::TaskId::from(id.as_str());
+                    if snapshot.get_task_result(&loop_id).is_none() {
+                        let terminal_id = glirulus_core::TaskId::from(body.terminal_task_id());
+                        if let Some(result) = snapshot.get_task_result(&terminal_id) {
                             let output = result.output.clone();
                             match crate::execution::decode_loop_envelope(&output) {
                                 Ok((LoopDecision::Done, inner)) => {
-                                    snapshot.clear_loop_iteration(&glirulus_core::TaskId::from(id));
-                                    snapshot.mark_task_completed(
-                                        glirulus_core::TaskId::from(id),
-                                        inner,
-                                    );
-                                    backend.save_snapshot_fenced(snapshot, claim).await?;
+                                    snapshot.remove_task_result(&loop_iter_input_id(id));
+                                    snapshot.clear_loop_iteration(&loop_id);
+                                    snapshot.mark_task_completed(loop_id, inner);
+                                    if let Some(next_cont) = next.as_deref() {
+                                        Self::set_position_at(next_cont, snapshot)?;
+                                    }
+                                    self.backend.save_snapshot_fenced(snapshot, claim).await?;
                                 }
                                 Ok((LoopDecision::Again, again_value)) => {
-                                    let current_iter =
-                                        snapshot.loop_iteration(&glirulus_core::TaskId::from(id));
-                                    let next_iter = current_iter + 1;
+                                    let current_iter = snapshot.loop_iteration(&loop_id);
+                                    let next_iter = current_iter.saturating_add(1);
                                     if next_iter >= *max_iterations {
                                         match on_max {
-                      glirulus_core::workflow::MaxIterationsPolicy::Fail => {
-                        return Err(
-                          WorkflowError::MaxIterationsExceeded {
-                            loop_id: glirulus_core::TaskId::from(id),
-                            max_iterations: *max_iterations,
-                          }
-                          .into(),
-                        );
-                      }
-                      glirulus_core::workflow::MaxIterationsPolicy::ExitWithLast => {
-                        snapshot.clear_loop_iteration(&glirulus_core::TaskId::from(id));
-                        snapshot.mark_task_completed(glirulus_core::TaskId::from(id.as_str()), again_value);
-                        backend.save_snapshot_fenced(snapshot, claim).await?;
-                      }
-                    }
+                                            glirulus_core::workflow::MaxIterationsPolicy::Fail => {
+                                                return Err(
+                                                    WorkflowError::MaxIterationsExceeded {
+                                                        loop_id,
+                                                        max_iterations: *max_iterations,
+                                                    }
+                                                    .into(),
+                                                );
+                                            }
+                                            glirulus_core::workflow::MaxIterationsPolicy::ExitWithLast => {
+                                                snapshot.remove_task_result(&loop_iter_input_id(id));
+                                                snapshot.clear_loop_iteration(&loop_id);
+                                                snapshot.mark_task_completed(loop_id, again_value);
+                                                if let Some(next_cont) = next.as_deref() {
+                                                    Self::set_position_at(next_cont, snapshot)?;
+                                                }
+                                                self.backend.save_snapshot_fenced(snapshot, claim).await?;
+                                            }
+                                        }
                                     } else {
-                                        // Clear body task results so the body becomes
-                                        // available for re-execution on the next poll.
+                                        // Clear body task results, persist `again_value`,
+                                        // and reset position back to `body.first_task_id()`.
                                         let body_ser = body.to_serializable();
                                         for tid in &body_ser.task_ids() {
                                             snapshot.remove_task_result(
                                                 &glirulus_core::TaskId::from(*tid),
                                             );
                                         }
-                                        snapshot.set_loop_iteration(
-                                            glirulus_core::TaskId::from(id),
-                                            next_iter,
+                                        snapshot.mark_task_completed(
+                                            loop_iter_input_id(id),
+                                            again_value,
                                         );
-                                        backend.save_snapshot_fenced(snapshot, claim).await?;
+                                        snapshot.set_loop_iteration(loop_id, next_iter);
+                                        Self::set_position_at(body, snapshot)?;
+                                        self.backend.save_snapshot_fenced(snapshot, claim).await?;
                                     }
                                 }
                                 Err(e) => {
                                     return Err(CodecError::DecodeFailed {
-                                        task_id: glirulus_core::TaskId::from(id),
+                                        task_id: loop_id,
                                         expected_type: "LoopEnvelope",
                                         source: e,
                                     }
@@ -626,32 +877,147 @@ where
                             }
                         }
                     }
-                    // Recurse into body and next.
-                    Self::resolve_loops_recursive(body, snapshot, backend, claim).await?;
+
                     if let Some(next) = next {
-                        Self::resolve_loops_recursive(next, snapshot, backend, claim).await?;
+                        self.resolve_controls_recursive(next, snapshot, envelope_codec, claim)
+                            .await?;
                     }
                 }
-                WorkflowContinuation::Task { next, .. }
-                | WorkflowContinuation::Delay { next, .. }
-                | WorkflowContinuation::AwaitSignal { next, .. }
-                | WorkflowContinuation::Branch { next, .. } => {
+                WorkflowContinuation::Branch {
+                    id,
+                    branches,
+                    default,
+                    next,
+                    ..
+                } => {
+                    let branch_id = glirulus_core::TaskId::from(id.as_str());
+                    let sel_id = branch_selection_id(id);
+
+                    if (snapshot.get_task_result(&sel_id).is_some()
+                        || snapshot.get_task_result(&branch_id).is_some())
+                        && let Ok(Some(chosen)) =
+                            self.chosen_branch(id, branches, default.as_deref(), snapshot)
+                    {
+                        self.resolve_controls_recursive(chosen, snapshot, envelope_codec, claim)
+                            .await?;
+
+                        if self.is_workflow_complete(chosen, snapshot) {
+                            let pending_typed_key =
+                                snapshot.get_task_result_bytes(&branch_id).and_then(|raw| {
+                                    decode_typed_branch_checkpoint(&raw).map(|(k, _)| k.to_string())
+                                });
+                            if let Some(key) = pending_typed_key {
+                                let term_id =
+                                    glirulus_core::TaskId::from(chosen.terminal_task_id());
+                                let arm_output = snapshot
+                                    .get_task_result_bytes(&term_id)
+                                    .or_else(|| snapshot.get_last_task_output())
+                                    .unwrap_or_default();
+                                let wrapped = match envelope_codec {
+                                    Some(codec) => {
+                                        codec.encode_branch_envelope(&key, &arm_output)?
+                                    }
+                                    None => arm_output,
+                                };
+                                let sel_marker = encode_typed_branch_checkpoint(&key, &[]);
+                                self.backend
+                                    .save_task_result_fenced(
+                                        &snapshot.instance_id,
+                                        &sel_id,
+                                        sel_marker.clone(),
+                                        claim,
+                                    )
+                                    .await?;
+                                snapshot.mark_task_completed(sel_id, sel_marker);
+                                snapshot.mark_task_completed(branch_id, wrapped);
+                                if let Some(next_cont) = next.as_deref() {
+                                    Self::set_position_at(next_cont, snapshot)?;
+                                }
+                                self.backend.save_snapshot_fenced(snapshot, claim).await?;
+                            } else if let Some(next_cont) = next.as_deref()
+                                && snapshot.current_task_id().is_some_and(|cur| {
+                                    Self::find_task_id_in_continuation(chosen, &cur)
+                                })
+                            {
+                                Self::set_position_at(next_cont, snapshot)?;
+                                self.backend.save_snapshot_fenced(snapshot, claim).await?;
+                            }
+                        }
+                    }
+
                     if let Some(next) = next {
-                        Self::resolve_loops_recursive(next, snapshot, backend, claim).await?;
+                        self.resolve_controls_recursive(next, snapshot, envelope_codec, claim)
+                            .await?;
+                    }
+                }
+                WorkflowContinuation::ChildWorkflow { id, child, next } => {
+                    self.resolve_controls_recursive(child, snapshot, envelope_codec, claim)
+                        .await?;
+
+                    let child_id = glirulus_core::TaskId::from(id.as_str());
+                    if snapshot.get_task_result(&child_id).is_none()
+                        && self.is_workflow_complete(child, snapshot)
+                    {
+                        let term_id = glirulus_core::TaskId::from(child.terminal_task_id());
+                        let child_output = snapshot
+                            .get_task_result_bytes(&term_id)
+                            .or_else(|| snapshot.get_last_task_output())
+                            .unwrap_or_default();
+                        snapshot.mark_task_completed(child_id, child_output);
+                        if let Some(next_cont) = next.as_deref() {
+                            Self::set_position_at(next_cont, snapshot)?;
+                        }
+                        self.backend.save_snapshot_fenced(snapshot, claim).await?;
+                    }
+
+                    if let Some(next) = next {
+                        self.resolve_controls_recursive(next, snapshot, envelope_codec, claim)
+                            .await?;
                     }
                 }
                 WorkflowContinuation::Fork { branches, join, .. } => {
                     for branch in branches {
-                        Self::resolve_loops_recursive(branch, snapshot, backend, claim).await?;
+                        self.resolve_controls_recursive(branch, snapshot, envelope_codec, claim)
+                            .await?;
                     }
+
+                    // If an inner control node (e.g. Loop/Branch/ChildWorkflow) just
+                    // finished a fork branch, advance to the next incomplete branch or join.
+                    let cur_in_completed_branch = snapshot.current_task_id().is_some_and(|cur| {
+                        branches.iter().any(|b| {
+                            Self::find_task_id_in_continuation(b, &cur)
+                                && self.is_workflow_complete(b, snapshot)
+                        })
+                    });
+                    if cur_in_completed_branch {
+                        let mut advanced = false;
+                        for branch in branches {
+                            if !self.is_workflow_complete(branch, snapshot) {
+                                Self::set_position_at(branch, snapshot)?;
+                                advanced = true;
+                                break;
+                            }
+                        }
+                        if !advanced && let Some(join_cont) = join.as_deref() {
+                            Self::set_position_at(join_cont, snapshot)?;
+                            advanced = true;
+                        }
+                        if advanced {
+                            self.backend.save_snapshot_fenced(snapshot, claim).await?;
+                        }
+                    }
+
                     if let Some(join) = join {
-                        Self::resolve_loops_recursive(join, snapshot, backend, claim).await?;
+                        self.resolve_controls_recursive(join, snapshot, envelope_codec, claim)
+                            .await?;
                     }
                 }
-                WorkflowContinuation::ChildWorkflow { child, next, .. } => {
-                    Self::resolve_loops_recursive(child, snapshot, backend, claim).await?;
+                WorkflowContinuation::Task { next, .. }
+                | WorkflowContinuation::Delay { next, .. }
+                | WorkflowContinuation::AwaitSignal { next, .. } => {
                     if let Some(next) = next {
-                        Self::resolve_loops_recursive(next, snapshot, backend, claim).await?;
+                        self.resolve_controls_recursive(next, snapshot, envelope_codec, claim)
+                            .await?;
                     }
                 }
             }
@@ -659,71 +1025,52 @@ where
         })
     }
 
-    /// A selector checkpoint retains the full versioned input for its chosen
-    /// child. A routing key selects its child; an explicit empty projection
-    /// completes a source-authored empty arm without inventing a task.
+    /// Resolve the chosen child arm of a `Branch` node via [`Self::branch_selector`].
+    ///
+    /// Reads the dedicated `branch_selection_id(id)` checkpoint first (for typed
+    /// branches whose primary `branch_id` result is overwritten with a `BranchEnvelope`),
+    /// falling back to `branch_id` (for external executors).
     fn chosen_branch<'a>(
+        &self,
         id: &str,
         branches: &'a std::collections::HashMap<String, Box<WorkflowContinuation>>,
         default: Option<&'a WorkflowContinuation>,
         snapshot: &WorkflowSnapshot,
     ) -> Result<Option<&'a WorkflowContinuation>, crate::error::RuntimeError> {
         let payload = snapshot
-            .get_task_result_bytes(&glirulus_core::TaskId::from(id))
+            .get_task_result_bytes(&branch_selection_id(id))
+            .or_else(|| snapshot.get_task_result_bytes(&glirulus_core::TaskId::from(id)))
             .ok_or_else(|| {
                 WorkflowError::ResumeError("branch selector checkpoint unavailable".into())
             })?;
-        #[cfg(feature = "json")]
-        {
-            let value: serde_json::Value = serde_json::from_slice(&payload).map_err(|_| {
-                WorkflowError::ResumeError("branch selector input unavailable".into())
-            })?;
-            let key = value
-                .get("routingKey")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    WorkflowError::ResumeError("branch routing key unavailable".into())
-                })?;
-            // A trusted external selector may explicitly select an authored empty
-            // arm. It has no child task; absent/unknown keys still fail closed.
-            let empty = value
-                .get("routingEmpty")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            if empty {
-                if branches.contains_key(key) || default.is_some() {
+
+        match self.branch_selector.select(id, &payload)? {
+            BranchSelection::Empty(key) => {
+                if branches.contains_key(&key) || default.is_some() {
                     return Err(WorkflowError::ResumeError(
                         "empty branch conflicts with a declared child".into(),
                     )
                     .into());
                 }
-                return Ok(None);
+                Ok(None)
             }
-            branches
-                .get(key)
+            BranchSelection::Key(key) => branches
+                .get(&key)
                 .map(Box::as_ref)
                 .or(default)
                 .map(Some)
                 .ok_or_else(|| {
                     WorkflowError::ResumeError("branch routing key is undeclared".into()).into()
-                })
-        }
-        #[cfg(not(feature = "json"))]
-        {
-            let _ = (payload, branches, default);
-            Err(WorkflowError::ResumeError(
-                "external branch requires a JSON routing projection".into(),
-            )
-            .into())
+                }),
         }
     }
 
     /// Check if the workflow is complete based on the snapshot.
     pub(super) fn is_workflow_complete(
+        &self,
         continuation: &WorkflowContinuation,
         snapshot: &WorkflowSnapshot,
     ) -> bool {
-        // Check if all tasks in the continuation are completed
         match continuation {
             WorkflowContinuation::Task { id, next, .. } => {
                 if snapshot
@@ -732,11 +1079,8 @@ where
                 {
                     return false;
                 }
-                if let Some(next_cont) = next {
-                    Self::is_workflow_complete(next_cont, snapshot)
-                } else {
-                    true // Last task completed
-                }
+                next.as_ref()
+                    .is_none_or(|n| self.is_workflow_complete(n, snapshot))
             }
             WorkflowContinuation::Delay { id, next, .. }
             | WorkflowContinuation::AwaitSignal { id, next, .. } => {
@@ -747,21 +1091,16 @@ where
                     return false;
                 }
                 next.as_ref()
-                    .is_none_or(|n| Self::is_workflow_complete(n, snapshot))
+                    .is_none_or(|n| self.is_workflow_complete(n, snapshot))
             }
             WorkflowContinuation::Fork { branches, join, .. } => {
-                // All branches must be completed (recursively check entire branch chain)
                 for branch in branches {
-                    if !Self::is_workflow_complete(branch, snapshot) {
+                    if !self.is_workflow_complete(branch, snapshot) {
                         return false;
                     }
                 }
-                // Join must be completed if it exists
-                if let Some(join_cont) = join {
-                    Self::is_workflow_complete(join_cont, snapshot)
-                } else {
-                    true
-                }
+                join.as_ref()
+                    .is_none_or(|j| self.is_workflow_complete(j, snapshot))
             }
             WorkflowContinuation::Branch {
                 id,
@@ -769,16 +1108,15 @@ where
                 default,
                 next,
                 ..
-            } => Self::chosen_branch(id, branches, default.as_deref(), snapshot).is_ok_and(
-                |chosen| {
-                    chosen.is_none_or(|chosen| Self::is_workflow_complete(chosen, snapshot))
+            } => self
+                .chosen_branch(id, branches, default.as_deref(), snapshot)
+                .is_ok_and(|chosen| {
+                    chosen.is_none_or(|c| self.is_workflow_complete(c, snapshot))
                         && next
                             .as_ref()
-                            .is_none_or(|n| Self::is_workflow_complete(n, snapshot))
-                },
-            ),
+                            .is_none_or(|n| self.is_workflow_complete(n, snapshot))
+                }),
             WorkflowContinuation::Loop { id, next, .. } => {
-                // Loop is complete when the loop node itself has a cached result
                 if snapshot
                     .get_task_result(&glirulus_core::TaskId::from(id))
                     .is_none()
@@ -786,10 +1124,9 @@ where
                     return false;
                 }
                 next.as_ref()
-                    .is_none_or(|n| Self::is_workflow_complete(n, snapshot))
+                    .is_none_or(|n| self.is_workflow_complete(n, snapshot))
             }
             WorkflowContinuation::ChildWorkflow { id, next, .. } => {
-                // ChildWorkflow is complete when the node itself has a cached result
                 if snapshot
                     .get_task_result(&glirulus_core::TaskId::from(id))
                     .is_none()
@@ -797,7 +1134,7 @@ where
                     return false;
                 }
                 next.as_ref()
-                    .is_none_or(|n| Self::is_workflow_complete(n, snapshot))
+                    .is_none_or(|n| self.is_workflow_complete(n, snapshot))
             }
         }
     }

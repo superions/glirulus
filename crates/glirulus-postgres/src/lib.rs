@@ -88,6 +88,7 @@ mod task_result_store;
 mod wakeup;
 
 pub use backend::{PoolOptions, PostgresBackend, verify_pool_schema};
+pub use glirulus_core::snapshot_format::{DecodeLimits, PayloadTooLargeError};
 pub use glirulus_persistence::{WorkflowFilter, WorkflowPage, WorkflowSummary};
 pub use signal_store::{WaitArbitrator, WaitFuture, WaitResolution};
 pub use wakeup::{DEFAULT_WAKEUP_CHANNEL_CAPACITY, wakeup_drops_total};

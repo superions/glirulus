@@ -162,7 +162,15 @@ impl<B: SnapshotStore> LoopHooks for CheckpointingLoopHooks<'_, B> {
         let loop_id = glirulus_core::TaskId::from(loop_id);
         self.snapshot.clear_loop_iteration(&loop_id);
         self.snapshot.mark_task_completed(loop_id, output.clone());
-        self.backend.save_snapshot(self.snapshot).await?;
+        if self.track_position {
+            self.backend.save_snapshot(self.snapshot).await?;
+        } else {
+            // Inside a parallel fork branch: never clobber sibling branch
+            // task results with a full save_snapshot overwrite.
+            self.backend
+                .save_task_result(&self.snapshot.instance_id, &loop_id, output.clone())
+                .await?;
+        }
         Ok(())
     }
 
@@ -181,12 +189,12 @@ impl<B: SnapshotStore> LoopHooks for CheckpointingLoopHooks<'_, B> {
                 iteration: next_iteration,
                 next_task_id: Some(glirulus_core::TaskId::from(body.first_task_id())),
             });
+            self.backend.save_snapshot(self.snapshot).await?;
         }
-        // Always persist: the cleared body task results and updated iteration
-        // counter must reach the backend so that nested executors (e.g.
-        // execute_branch_with_checkpointing) that load a fresh snapshot
-        // don't see stale cached body results from the previous iteration.
-        self.backend.save_snapshot(self.snapshot).await?;
+        // When `track_position == false` (parallel fork branch), avoid writing a
+        // full snapshot that would overwrite sibling branches; branch loop bodies
+        // execute with `use_cached_results = false` so cleared body tasks are
+        // always re-executed on subsequent iterations.
         Ok(())
     }
 }

@@ -2646,3 +2646,413 @@ async fn glir06_lazy_wakeup_zero_listen_connections_and_pg_worker_concurrency_ob
         peak.load(Ordering::SeqCst)
     );
 }
+
+#[tokio::test]
+async fn glir07_pooled_worker_loop_branch_fork_and_child_workflow_parity() {
+    use glirulus_core::branch_key::BranchKey;
+    use glirulus_core::context::WorkflowContext;
+    use glirulus_core::loop_result::LoopResult;
+    use glirulus_core::registry::TaskRegistry;
+    use glirulus_core::task::{BranchEnvelope, BranchOutputs};
+    use glirulus_core::workflow::{MaxIterationsPolicy, WorkflowBuilder};
+    use glirulus_runtime::{PooledWorker, WorkflowClient};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[derive(Clone, Copy)]
+    enum Tier {
+        High,
+        Low,
+    }
+    impl BranchKey for Tier {
+        fn as_key(&self) -> &'static str {
+            match self {
+                Self::High => "high",
+                Self::Low => "low",
+            }
+        }
+        fn all_keys() -> &'static [&'static str] {
+            &["high", "low"]
+        }
+    }
+
+    let (_c, backend) = setup().await;
+    let client = WorkflowClient::new(backend.clone());
+
+    // 1. Multi-iteration Loop -> downstream task
+    let ctx_loop = WorkflowContext::new("pg-loop-wf", Arc::new(JsonCodec), Arc::new(()));
+    let wf_loop = WorkflowBuilder::new(ctx_loop)
+        .loop_task(
+            "inc",
+            |n: u32| async move {
+                if n < 3 {
+                    Ok(LoopResult::Again(n + 1))
+                } else {
+                    Ok(LoopResult::Done(n * 10))
+                }
+            },
+            10,
+        )
+        .then("after_loop", |v: u32| async move { Ok(v + 5) })
+        .build()
+        .unwrap();
+    let loop_hash = *wf_loop.definition_hash();
+
+    // 2. Typed Branch -> downstream task
+    let ctx_br = WorkflowContext::new("pg-branch-wf", Arc::new(JsonCodec), Arc::new(()));
+    let wf_br = WorkflowBuilder::new(ctx_br)
+        .then("prep_br", |x: u32| async move { Ok(x + 1) })
+        .route::<u32, Tier, _, _>(
+            |x: u32| async move { Ok(if x > 5 { Tier::High } else { Tier::Low }) },
+        )
+        .branch(Tier::High, |b| {
+            b.then("mul10", |x: u32| async move { Ok(x * 10) })
+        })
+        .branch(Tier::Low, |b| {
+            b.then("add100", |x: u32| async move { Ok(x + 100) })
+        })
+        .done()
+        .then("after_br", |env: BranchEnvelope<u32>| async move {
+            Ok(format!("{}:{}", env.branch, env.result))
+        })
+        .build()
+        .unwrap();
+    let br_hash = *wf_br.definition_hash();
+
+    // 3. Predecessor -> Multi-branch Fork (verifying pre-fork input preserved for BOTH branches!) -> Join
+    let ctx_fork = WorkflowContext::new("pg-fork-wf", Arc::new(JsonCodec), Arc::new(()));
+    let wf_fork = WorkflowBuilder::new(ctx_fork)
+        .then("seed", |x: u32| async move { Ok(x + 2) })
+        .branches(|b| {
+            b.add("fa", |x: u32| async move { Ok(x * 3) });
+            b.add("fb", |x: u32| async move { Ok(x + 50) });
+        })
+        .join("combine", |res: BranchOutputs<JsonCodec>| async move {
+            let a: u32 = res.get_by_id("fa")?;
+            let b: u32 = res.get_by_id("fb")?;
+            Ok(a + b)
+        })
+        .build()
+        .unwrap();
+    let fork_hash = *wf_fork.definition_hash();
+
+    // 4. ChildWorkflow -> downstream task
+    let child_ctx = WorkflowContext::new("pg-child-sub", Arc::new(JsonCodec), Arc::new(()));
+    let child_wf = WorkflowBuilder::new(child_ctx)
+        .then("c1", |x: u32| async move { Ok(x * 2) })
+        .then("c2", |x: u32| async move { Ok(x + 7) })
+        .build()
+        .unwrap();
+    let parent_ctx = WorkflowContext::new("pg-parent-wf", Arc::new(JsonCodec), Arc::new(()));
+    let wf_child = WorkflowBuilder::new(parent_ctx)
+        .then_flow(child_wf)
+        .then("after_child", |x: u32| async move { Ok(x + 1) })
+        .build()
+        .unwrap();
+    let child_hash = *wf_child.definition_hash();
+
+    // 5. Loop hitting MaxIterationsPolicy::Fail settles as Failed cleanly
+    let ctx_lfail = WorkflowContext::new("pg-loop-fail", Arc::new(JsonCodec), Arc::new(()));
+    let wf_lfail = WorkflowBuilder::new(ctx_lfail)
+        .loop_task_with_policy(
+            "never_done",
+            |n: u32| async move { Ok(LoopResult::Again(n + 1)) },
+            2,
+            MaxIterationsPolicy::Fail,
+        )
+        .build()
+        .unwrap();
+    let lfail_hash = *wf_lfail.definition_hash();
+
+    client.submit(&wf_loop, "wf-07-loop", 0u32).await.unwrap();
+    client.submit(&wf_br, "wf-07-br-hi", 10u32).await.unwrap();
+    client.submit(&wf_br, "wf-07-br-lo", 2u32).await.unwrap();
+    client.submit(&wf_fork, "wf-07-fork", 5u32).await.unwrap();
+    client.submit(&wf_child, "wf-07-child", 4u32).await.unwrap();
+    client.submit(&wf_lfail, "wf-07-lfail", 0u32).await.unwrap();
+
+    let worker = PooledWorker::new("pg-parity-worker", backend.clone(), TaskRegistry::new());
+    let handle = worker.spawn(
+        Duration::from_millis(20),
+        vec![
+            (loop_hash, Arc::new(wf_loop)),
+            (br_hash, Arc::new(wf_br)),
+            (fork_hash, Arc::new(wf_fork)),
+            (child_hash, Arc::new(wf_child)),
+            (lfail_hash, Arc::new(wf_lfail)),
+        ],
+    );
+
+    let ids = [
+        "wf-07-loop",
+        "wf-07-br-hi",
+        "wf-07-br-lo",
+        "wf-07-fork",
+        "wf-07-child",
+        "wf-07-lfail",
+    ];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut all_done = true;
+        for id in ids {
+            if !backend.load_snapshot(id).await.unwrap().state.is_terminal() {
+                all_done = false;
+                break;
+            }
+        }
+        if all_done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for GLIR-07 workflows"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    handle
+        .shutdown_graceful(Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    // Verify Loop: 0 -> 1 -> 2 -> 3 -> Done(30) -> after_loop(35)
+    let snap_loop = backend.load_snapshot("wf-07-loop").await.unwrap();
+    assert!(snap_loop.state.is_completed(), "loop snap: {snap_loop:?}");
+    let loop_val: u32 = serde_json::from_slice(&snap_loop.final_output_bytes().unwrap()).unwrap();
+    assert_eq!(loop_val, 35);
+
+    // Verify Typed Branch high: 10 + 1 = 11 -> "high" -> 11 * 10 = 110 -> "high:110"
+    let snap_hi = backend.load_snapshot("wf-07-br-hi").await.unwrap();
+    assert!(snap_hi.state.is_completed(), "br-hi snap: {snap_hi:?}");
+    let hi_val: String = serde_json::from_slice(&snap_hi.final_output_bytes().unwrap()).unwrap();
+    assert_eq!(hi_val, "high:110");
+
+    // Verify Typed Branch low: 2 + 1 = 3 -> "low" -> 3 + 100 = 103 -> "low:103"
+    let snap_lo = backend.load_snapshot("wf-07-br-lo").await.unwrap();
+    assert!(snap_lo.state.is_completed(), "br-lo snap: {snap_lo:?}");
+    let lo_val: String = serde_json::from_slice(&snap_lo.final_output_bytes().unwrap()).unwrap();
+    assert_eq!(lo_val, "low:103");
+
+    // Verify Fork: seed(5) = 7 -> fa(7) = 21 AND fb(7) = 57 (NOT fb(21) = 71!) -> join = 78
+    let snap_fork = backend.load_snapshot("wf-07-fork").await.unwrap();
+    assert!(snap_fork.state.is_completed(), "fork snap: {snap_fork:?}");
+    let fork_val: u32 = serde_json::from_slice(&snap_fork.final_output_bytes().unwrap()).unwrap();
+    assert_eq!(
+        fork_val, 78,
+        "both fork branches must receive pre-fork input 7"
+    );
+
+    // Verify ChildWorkflow: (4 * 2 + 7) + 1 = 16
+    let snap_child = backend.load_snapshot("wf-07-child").await.unwrap();
+    assert!(
+        snap_child.state.is_completed(),
+        "child snap: {snap_child:?}"
+    );
+    let child_val: u32 = serde_json::from_slice(&snap_child.final_output_bytes().unwrap()).unwrap();
+    assert_eq!(child_val, 16);
+
+    // Verify Loop MaxIterationsPolicy::Fail transitions to Failed
+    let snap_lfail = backend.load_snapshot("wf-07-lfail").await.unwrap();
+    assert!(
+        snap_lfail.state.is_failed(),
+        "expected Failed, got {snap_lfail:?}"
+    );
+}
+
+#[tokio::test]
+async fn glir07_checkpointing_runner_parallel_fork_nested_controls_no_sibling_clobber_and_decode_limits()
+ {
+    use glirulus_core::branch_key::BranchKey;
+    use glirulus_core::branch_results::NamedBranchResults;
+    use glirulus_core::context::WorkflowContext;
+    use glirulus_core::loop_result::LoopResult;
+    use glirulus_core::task::BranchEnvelope;
+    use glirulus_core::workflow::{
+        Workflow, WorkflowBuilder, WorkflowContinuation, WorkflowStatus,
+    };
+    use glirulus_postgres::DecodeLimits;
+    use glirulus_runtime::CheckpointingRunner;
+    use std::sync::Arc;
+
+    #[derive(Clone, Copy)]
+    enum Sign {
+        Pos,
+        Zero,
+    }
+    impl BranchKey for Sign {
+        fn as_key(&self) -> &'static str {
+            match self {
+                Self::Pos => "pos",
+                Self::Zero => "zero",
+            }
+        }
+        fn all_keys() -> &'static [&'static str] {
+            &["pos", "zero"]
+        }
+    }
+
+    let (_c, backend) = setup().await;
+
+    // Build 3 parallel fork branches containing Loop, Branch, and ChildWorkflow respectively!
+    let loop_branch = WorkflowBuilder::new(WorkflowContext::new(
+        "b-loop-sub",
+        Arc::new(JsonCodec),
+        Arc::new(()),
+    ))
+    .loop_task(
+        "bl_step",
+        |n: u32| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if n < 3 {
+                Ok(LoopResult::Again(n + 1))
+            } else {
+                Ok(LoopResult::Done(n * 100))
+            }
+        },
+        10,
+    )
+    .build()
+    .unwrap();
+
+    let route_branch = WorkflowBuilder::new(WorkflowContext::new(
+        "b-route-sub",
+        Arc::new(JsonCodec),
+        Arc::new(()),
+    ))
+    .route::<u32, Sign, _, _>(
+        |x: u32| async move { Ok(if x > 0 { Sign::Pos } else { Sign::Zero }) },
+    )
+    .branch(Sign::Pos, |bb| {
+        bb.then("bb_pos", |x: u32| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            Ok(x + 20)
+        })
+    })
+    .branch(Sign::Zero, |bb| {
+        bb.then("bb_zero", |x: u32| async move { Ok(x) })
+    })
+    .done()
+    .build()
+    .unwrap();
+
+    let inner_child = WorkflowBuilder::new(WorkflowContext::new(
+        "nested-child",
+        Arc::new(JsonCodec),
+        Arc::new(()),
+    ))
+    .then("nc1", |x: u32| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        Ok(x + 10)
+    })
+    .build()
+    .unwrap();
+
+    let child_branch: Workflow<JsonCodec, u32, ()> = WorkflowBuilder::new(WorkflowContext::new(
+        "b-child-sub",
+        Arc::new(JsonCodec),
+        Arc::new(()),
+    ))
+    .then_flow(inner_child)
+    .build()
+    .unwrap();
+
+    let loop_key = loop_branch.continuation().id().to_string();
+    let route_key = route_branch.continuation().id().to_string();
+    let child_key = child_branch.continuation().id().to_string();
+
+    let join_wf = WorkflowBuilder::new(WorkflowContext::new(
+        "join-sub",
+        Arc::new(JsonCodec),
+        Arc::new(()),
+    ))
+    .then("join_all", {
+        let loop_key = loop_key.clone();
+        let route_key = route_key.clone();
+        let child_key = child_key.clone();
+        move |res: NamedBranchResults| {
+            let loop_key = loop_key.clone();
+            let route_key = route_key.clone();
+            let child_key = child_key.clone();
+            async move {
+                let map = res.into_map();
+                let l: u32 = serde_json::from_slice(&map[&loop_key])?;
+                let br: BranchEnvelope<u32> = serde_json::from_slice(&map[&route_key])?;
+                let ch: u32 = serde_json::from_slice(&map[&child_key])?;
+                Ok(l + br.result + ch)
+            }
+        }
+    })
+    .build()
+    .unwrap();
+
+    let fork_cont = WorkflowContinuation::Fork {
+        id: "par_fork".into(),
+        branches: vec![
+            Arc::new(loop_branch.into_continuation()),
+            Arc::new(route_branch.into_continuation()),
+            Arc::new(child_branch.into_continuation()),
+        ]
+        .into_boxed_slice(),
+        join: Some(Box::new(join_wf.into_continuation())),
+    };
+
+    let wf: Workflow<JsonCodec, u32, ()> = Workflow::from_continuation(
+        WorkflowContext::new("par-fork-nested", Arc::new(JsonCodec), Arc::new(())),
+        fork_cont,
+    );
+
+    let runner = CheckpointingRunner::new(backend.clone());
+    let status = runner.run(&wf, "wf-07-par-nested", 1u32).await.unwrap();
+    assert!(matches!(status, WorkflowStatus::Completed));
+
+    let snap = backend.load_snapshot("wf-07-par-nested").await.unwrap();
+    let total: u32 = serde_json::from_slice(&snap.final_output_bytes().unwrap()).unwrap();
+    // loop: 1->2->3->300, branch: 1+20=21, child: 1+10=11 => 332
+    assert_eq!(total, 332);
+
+    // Also verify all 3 nested branch checkpoint results survived without sibling clobbering
+    use glirulus_persistence::TaskResultStore;
+    assert!(
+        backend
+            .load_task_result(
+                "wf-07-par-nested",
+                &glirulus_core::TaskId::from(loop_key.as_str())
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        backend
+            .load_task_result(
+                "wf-07-par-nested",
+                &glirulus_core::TaskId::from(route_key.as_str())
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        backend
+            .load_task_result(
+                "wf-07-par-nested",
+                &glirulus_core::TaskId::from(child_key.as_str())
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Verify PostgresBackend::with_decode_limits rejects oversized snapshots before codec decode
+    let strict_backend = backend.clone().with_decode_limits(DecodeLimits {
+        max_snapshot_bytes: 16,
+        max_payload_bytes: 16,
+    });
+    let err = strict_backend
+        .load_snapshot("wf-07-par-nested")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds maximum allowed"),
+        "expected PayloadTooLargeError, got: {err}"
+    );
+}

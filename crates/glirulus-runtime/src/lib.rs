@@ -100,8 +100,9 @@ pub use runner::WorkflowRunner;
 pub use runner::distributed::CheckpointingRunner;
 pub use runner::in_process::InProcessRunner;
 pub use worker::{
-    ExternalTaskExecutor, ExternalWorkflow, LiveWorkflowIndex, PooledWorker, PooledWorkerBuilder,
-    WorkerHandle, WorkerObserver, WorkflowIndex, WorkflowRegistry,
+    BranchSelection, BranchSelector, DefaultBranchSelector, ExternalTaskExecutor, ExternalWorkflow,
+    LiveWorkflowIndex, PooledWorker, PooledWorkerBuilder, WorkerHandle, WorkerObserver,
+    WorkflowIndex, WorkflowRegistry,
 };
 
 pub use glirulus_core::branch_key::BranchKey;

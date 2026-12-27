@@ -28,7 +28,7 @@ disabled; OpenTelemetry is opt-in.
 - Single-process runners or pooled workers sharing a persistence backend.
 - Workflows built through the Rust builder API or optional `#[task]`, `workflow!`
   and `BranchKey` macros.
-- JSON or rkyv snapshots, with optional OpenTelemetry integration.
+- Versioned JSON durable snapshots and JSON or rkyv task-payload codecs, with optional OpenTelemetry integration.
 
 The application owns business rules, authorization and external effects.
 External effects need application-level idempotency; workflow checkpoints do
@@ -68,7 +68,7 @@ checkpointing, PostgreSQL backend and basic worker model are inherited features.
 
 | Capability | Original Sayiir 1.0.0 | Glirulus 1.0.0 |
 | --- | --- | --- |
-| Typed workflows, macros, JSON/rkyv, PostgreSQL checkpoints | Included | Retained |
+| Typed workflows, macros, JSON snapshots + JSON/rkyv task payloads, PostgreSQL checkpoints | Included | Retained |
 | Attach an existing PostgreSQL pool without library DDL | Connection setup runs library migrations; no attach-only constructor | `from_pool_without_migrations`; caller supplies the schema |
 | Snapshot admission/restart and correlated-event delivery in a caller's transaction | No corresponding caller-transaction APIs | Explicit APIs preserve the caller's commit boundary |
 | Correlated-event replay identity | No correlated UUID/acceptance-time API | UUID, acceptance time and exact bytes retained across redelivery |

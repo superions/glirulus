@@ -250,155 +250,235 @@ impl SerializableContinuation {
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn compute_definition_hash(&self) -> crate::DefinitionHash {
-        #[allow(clippy::too_many_lines)]
-        fn hash_continuation(cont: &SerializableContinuation, hasher: &mut Sha256) {
-            match cont {
-                SerializableContinuation::Task {
-                    id,
-                    timeout_ms,
-                    retry_policy,
-                    version,
-                    next,
-                    ..
-                } => {
-                    hasher.update(b"T:"); // Tag for Task
-                    hasher.update(id.as_bytes());
-                    if let Some(ms) = timeout_ms {
-                        hasher.update(b":t:");
-                        hasher.update(ms.to_string().as_bytes());
-                    }
-                    if let Some(rp) = retry_policy {
-                        hasher.update(b":r:");
-                        hasher.update(rp.max_retries.to_string().as_bytes());
-                        hasher.update(b":");
-                        hasher.update(rp.initial_delay.as_millis().to_string().as_bytes());
-                        hasher.update(b":");
-                        hasher.update(rp.backoff_multiplier.to_string().as_bytes());
-                    }
-                    if let Some(v) = version {
-                        hasher.update(b":v:");
-                        hasher.update(v.as_bytes());
-                    }
-                    hasher.update(b";");
-                    if let Some(n) = next {
-                        hash_continuation(n, hasher);
-                    }
-                }
-                SerializableContinuation::Fork { id, branches, join } => {
-                    hasher.update(b"F:");
-                    hasher.update(id.as_bytes());
-                    hasher.update(b"[");
-                    for branch in branches {
-                        hash_continuation(branch, hasher);
-                        hasher.update(b",");
-                    }
-                    hasher.update(b"]");
-                    if let Some(j) = join {
-                        hasher.update(b"J:");
-                        hash_continuation(j, hasher);
-                    }
-                }
-                SerializableContinuation::Delay {
-                    id,
-                    duration_ms,
-                    next,
-                } => {
-                    hasher.update(b"D:");
-                    hasher.update(id.as_bytes());
-                    hasher.update(b":");
-                    hasher.update(duration_ms.to_string().as_bytes());
-                    hasher.update(b";");
-                    if let Some(n) = next {
-                        hash_continuation(n, hasher);
-                    }
-                }
-                SerializableContinuation::AwaitSignal {
-                    id,
-                    signal_name,
-                    timeout_ms,
-                    next,
-                } => {
-                    hasher.update(b"S:");
-                    hasher.update(id.as_bytes());
-                    hasher.update(b":");
-                    hasher.update(signal_name.as_bytes());
-                    if let Some(ms) = timeout_ms {
-                        hasher.update(b":t:");
-                        hasher.update(ms.to_string().as_bytes());
-                    }
-                    hasher.update(b";");
-                    if let Some(n) = next {
-                        hash_continuation(n, hasher);
-                    }
-                }
-                SerializableContinuation::Branch {
-                    id,
-                    branches,
-                    default,
-                    next,
-                } => {
-                    hasher.update(b"B:");
-                    hasher.update(id.as_bytes());
-                    hasher.update(b"{");
-                    // Sort keys for deterministic hashing
-                    let mut keys: Vec<&String> = branches.keys().collect();
-                    keys.sort();
-                    for key in keys {
-                        hasher.update(key.as_bytes());
-                        hasher.update(b"=>");
-                        if let Some(branch) = branches.get(key) {
-                            hash_continuation(branch, hasher);
-                        }
-                        hasher.update(b",");
-                    }
-                    hasher.update(b"}");
-                    if let Some(d) = default {
-                        hasher.update(b"_=>");
-                        hash_continuation(d, hasher);
-                    }
-                    hasher.update(b";");
-                    if let Some(n) = next {
-                        hash_continuation(n, hasher);
-                    }
-                }
-                SerializableContinuation::Loop {
-                    id,
-                    body,
-                    max_iterations,
-                    on_max,
-                    next,
-                } => {
-                    hasher.update(b"L:");
-                    hasher.update(id.as_bytes());
-                    hasher.update(b":");
-                    hasher.update(max_iterations.to_string().as_bytes());
-                    hasher.update(b":");
-                    hasher.update(on_max.to_string().as_bytes());
-                    hasher.update(b"{");
-                    hash_continuation(body, hasher);
-                    hasher.update(b"}");
-                    hasher.update(b";");
-                    if let Some(n) = next {
-                        hash_continuation(n, hasher);
-                    }
-                }
-                SerializableContinuation::ChildWorkflow { id, child, next } => {
-                    hasher.update(b"CW:");
-                    hasher.update(id.as_bytes());
-                    hasher.update(b"{");
-                    hash_continuation(child, hasher);
-                    hasher.update(b"}");
-                    hasher.update(b";");
-                    if let Some(n) = next {
-                        hash_continuation(n, hasher);
-                    }
-                }
-            }
+        enum HashOp<'a> {
+            Visit(&'a SerializableContinuation),
+            Bytes(&'static [u8]),
+            Str(&'a str),
         }
 
         let mut hasher = Sha256::new();
-        hash_continuation(self, &mut hasher);
+        let mut stack: Vec<HashOp<'_>> = vec![HashOp::Visit(self)];
+
+        while let Some(op) = stack.pop() {
+            match op {
+                HashOp::Bytes(b) => hasher.update(b),
+                HashOp::Str(s) => hasher.update(s.as_bytes()),
+                HashOp::Visit(cont) => match cont {
+                    SerializableContinuation::Task {
+                        id,
+                        timeout_ms,
+                        retry_policy,
+                        version,
+                        next,
+                        ..
+                    } => {
+                        hasher.update(b"T:");
+                        hasher.update(id.as_bytes());
+                        if let Some(ms) = timeout_ms {
+                            hasher.update(b":t:");
+                            hasher.update(ms.to_string().as_bytes());
+                        }
+                        if let Some(rp) = retry_policy {
+                            hasher.update(b":r:");
+                            hasher.update(rp.max_retries.to_string().as_bytes());
+                            hasher.update(b":");
+                            hasher.update(rp.initial_delay.as_millis().to_string().as_bytes());
+                            hasher.update(b":");
+                            hasher.update(rp.backoff_multiplier.to_string().as_bytes());
+                        }
+                        if let Some(v) = version {
+                            hasher.update(b":v:");
+                            hasher.update(v.as_bytes());
+                        }
+                        hasher.update(b";");
+                        if let Some(n) = next {
+                            stack.push(HashOp::Visit(n));
+                        }
+                    }
+                    SerializableContinuation::Fork { id, branches, join } => {
+                        hasher.update(b"F:");
+                        hasher.update(id.as_bytes());
+                        hasher.update(b"[");
+                        if let Some(j) = join {
+                            stack.push(HashOp::Visit(j));
+                            stack.push(HashOp::Bytes(b"J:"));
+                        }
+                        stack.push(HashOp::Bytes(b"]"));
+                        for branch in branches.iter().rev() {
+                            stack.push(HashOp::Bytes(b","));
+                            stack.push(HashOp::Visit(branch));
+                        }
+                    }
+                    SerializableContinuation::Delay {
+                        id,
+                        duration_ms,
+                        next,
+                    } => {
+                        hasher.update(b"D:");
+                        hasher.update(id.as_bytes());
+                        hasher.update(b":");
+                        hasher.update(duration_ms.to_string().as_bytes());
+                        hasher.update(b";");
+                        if let Some(n) = next {
+                            stack.push(HashOp::Visit(n));
+                        }
+                    }
+                    SerializableContinuation::AwaitSignal {
+                        id,
+                        signal_name,
+                        timeout_ms,
+                        next,
+                    } => {
+                        hasher.update(b"S:");
+                        hasher.update(id.as_bytes());
+                        hasher.update(b":");
+                        hasher.update(signal_name.as_bytes());
+                        if let Some(ms) = timeout_ms {
+                            hasher.update(b":t:");
+                            hasher.update(ms.to_string().as_bytes());
+                        }
+                        hasher.update(b";");
+                        if let Some(n) = next {
+                            stack.push(HashOp::Visit(n));
+                        }
+                    }
+                    SerializableContinuation::Branch {
+                        id,
+                        branches,
+                        default,
+                        next,
+                    } => {
+                        hasher.update(b"B:");
+                        hasher.update(id.as_bytes());
+                        hasher.update(b"{");
+                        if let Some(n) = next {
+                            stack.push(HashOp::Visit(n));
+                        }
+                        stack.push(HashOp::Bytes(b";"));
+                        if let Some(d) = default {
+                            stack.push(HashOp::Visit(d));
+                            stack.push(HashOp::Bytes(b"_=>"));
+                        }
+                        stack.push(HashOp::Bytes(b"}"));
+                        let mut keys: Vec<&String> = branches.keys().collect();
+                        keys.sort();
+                        for key in keys.into_iter().rev() {
+                            stack.push(HashOp::Bytes(b","));
+                            if let Some(branch) = branches.get(key) {
+                                stack.push(HashOp::Visit(branch));
+                            }
+                            stack.push(HashOp::Bytes(b"=>"));
+                            stack.push(HashOp::Str(key.as_str()));
+                        }
+                    }
+                    SerializableContinuation::Loop {
+                        id,
+                        body,
+                        max_iterations,
+                        on_max,
+                        next,
+                    } => {
+                        hasher.update(b"L:");
+                        hasher.update(id.as_bytes());
+                        hasher.update(b":");
+                        hasher.update(max_iterations.to_string().as_bytes());
+                        hasher.update(b":");
+                        hasher.update(on_max.to_string().as_bytes());
+                        hasher.update(b"{");
+                        if let Some(n) = next {
+                            stack.push(HashOp::Visit(n));
+                        }
+                        stack.push(HashOp::Bytes(b"};"));
+                        stack.push(HashOp::Visit(body));
+                    }
+                    SerializableContinuation::ChildWorkflow { id, child, next } => {
+                        hasher.update(b"CW:");
+                        hasher.update(id.as_bytes());
+                        hasher.update(b"{");
+                        if let Some(n) = next {
+                            stack.push(HashOp::Visit(n));
+                        }
+                        stack.push(HashOp::Bytes(b"};"));
+                        stack.push(HashOp::Visit(child));
+                    }
+                },
+            }
+        }
+
         crate::DefinitionHash::from_hash(crate::Hash32::from_digest(hasher))
+    }
+}
+
+/// Iterative drop prevents stack overflow on deeply chained or nested
+/// [`SerializableContinuation`] trees.
+impl Drop for SerializableContinuation {
+    fn drop(&mut self) {
+        let mut stack: Vec<SerializableContinuation> = Vec::new();
+        let push_children =
+            |node: &mut SerializableContinuation, stack: &mut Vec<SerializableContinuation>| {
+                match node {
+                    SerializableContinuation::Task { next, .. }
+                    | SerializableContinuation::Delay { next, .. }
+                    | SerializableContinuation::AwaitSignal { next, .. } => {
+                        if let Some(n) = next.take() {
+                            stack.push(*n);
+                        }
+                    }
+                    SerializableContinuation::Fork { branches, join, .. } => {
+                        for b in std::mem::take(branches) {
+                            stack.push(b);
+                        }
+                        if let Some(j) = join.take() {
+                            stack.push(*j);
+                        }
+                    }
+                    SerializableContinuation::Branch {
+                        branches,
+                        default,
+                        next,
+                        ..
+                    } => {
+                        for (_, b) in std::mem::take(branches) {
+                            stack.push(*b);
+                        }
+                        if let Some(d) = default.take() {
+                            stack.push(*d);
+                        }
+                        if let Some(n) = next.take() {
+                            stack.push(*n);
+                        }
+                    }
+                    SerializableContinuation::Loop { body, next, .. } => {
+                        let dummy = SerializableContinuation::Delay {
+                            id: String::new(),
+                            duration_ms: 0,
+                            next: None,
+                        };
+                        let prev = std::mem::replace(body.as_mut(), dummy);
+                        stack.push(prev);
+                        if let Some(n) = next.take() {
+                            stack.push(*n);
+                        }
+                    }
+                    SerializableContinuation::ChildWorkflow { child, next, .. } => {
+                        let dummy = SerializableContinuation::Delay {
+                            id: String::new(),
+                            duration_ms: 0,
+                            next: None,
+                        };
+                        let prev = std::mem::replace(child.as_mut(), dummy);
+                        stack.push(prev);
+                        if let Some(n) = next.take() {
+                            stack.push(*n);
+                        }
+                    }
+                }
+            };
+
+        push_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            push_children(&mut node, &mut stack);
+        }
     }
 }
 

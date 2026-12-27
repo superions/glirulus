@@ -28,10 +28,12 @@ mod actor;
 
 /// Minimum allowed task claim TTL (2 ms) so heartbeat intervals remain non-zero.
 pub const MIN_CLAIM_TTL: Duration = Duration::from_millis(2);
+mod branch_selector;
 mod continuation;
 mod dispatch;
 mod observer;
 
+pub use branch_selector::{BranchSelection, BranchSelector, DefaultBranchSelector};
 pub use observer::WorkerObserver;
 
 /// A list of workflow definitions keyed by their definition hash.
@@ -204,6 +206,7 @@ pub struct PooledWorker<B> {
     aging_interval: Duration,
     tags: Vec<String>,
     observer: Option<Arc<dyn WorkerObserver>>,
+    branch_selector: Arc<dyn BranchSelector>,
     active_claims:
         Arc<std::sync::Mutex<std::collections::HashSet<(String, glirulus_core::TaskId)>>>,
 }
@@ -236,6 +239,7 @@ where
             aging_interval: Duration::from_secs(300),  // Default 5 minutes
             tags: vec![],
             observer: None,
+            branch_selector: Arc::new(DefaultBranchSelector),
             active_claims: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
@@ -326,6 +330,13 @@ where
         self
     }
 
+    /// Install a custom [`BranchSelector`] for decoding branch checkpoint payloads.
+    #[must_use]
+    pub fn with_branch_selector(mut self, selector: Arc<dyn BranchSelector>) -> Self {
+        self.branch_selector = selector;
+        self
+    }
+
     /// Get a reference to the backend.
     #[must_use]
     pub fn backend(&self) -> &Arc<B> {
@@ -363,6 +374,7 @@ where
             aging_interval: Duration::from_secs(300),
             tags: vec![],
             observer: None,
+            branch_selector: Arc::new(DefaultBranchSelector),
         }
     }
 }
@@ -392,6 +404,7 @@ pub struct PooledWorkerBuilder<B> {
     aging_interval: Duration,
     tags: Vec<String>,
     observer: Option<Arc<dyn WorkerObserver>>,
+    branch_selector: Arc<dyn BranchSelector>,
 }
 
 impl<B> PooledWorkerBuilder<B>
@@ -469,6 +482,13 @@ where
         self
     }
 
+    /// Install a custom [`BranchSelector`] for decoding branch checkpoint payloads.
+    #[must_use]
+    pub fn branch_selector(mut self, selector: Arc<dyn BranchSelector>) -> Self {
+        self.branch_selector = selector;
+        self
+    }
+
     /// Build the [`PooledWorker`].
     ///
     /// If no `worker_id` was set, generates one from `{hostname}-{pid}`.
@@ -485,6 +505,7 @@ where
             aging_interval: self.aging_interval,
             tags: self.tags,
             observer: self.observer,
+            branch_selector: self.branch_selector,
             active_claims: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }

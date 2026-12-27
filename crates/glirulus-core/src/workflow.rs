@@ -627,6 +627,25 @@ pub struct Workflow<C, Input, M = ()> {
 }
 
 impl<C, Input, M> Workflow<C, Input, M> {
+    /// Construct a runnable [`Workflow`] directly from a [`WorkflowContext`] and
+    /// an already-assembled [`WorkflowContinuation`], computing its definition hash
+    /// and [`TaskIndex`](crate::task_index::TaskIndex).
+    #[must_use]
+    pub fn from_continuation(
+        context: WorkflowContext<C, M>,
+        continuation: WorkflowContinuation,
+    ) -> Self {
+        let definition_hash = continuation.to_serializable().compute_definition_hash();
+        let task_index = Arc::new(crate::task_index::TaskIndex::build(&continuation));
+        Self {
+            definition_hash,
+            context,
+            continuation,
+            task_index,
+            _phantom: PhantomData,
+        }
+    }
+
     /// Get the workflow name (human-readable).
     #[must_use]
     pub fn workflow_id(&self) -> &str {
@@ -1474,12 +1493,12 @@ mod tests {
         assert!(result.is_ok());
 
         let runnable = result.unwrap();
-        match runnable {
+        match &runnable {
             crate::workflow::WorkflowContinuation::Delay {
                 id, duration, next, ..
             } => {
                 assert_eq!(id, "wait");
-                assert_eq!(duration, std::time::Duration::from_secs(5));
+                assert_eq!(*duration, std::time::Duration::from_secs(5));
                 assert!(next.is_none());
             }
             _ => panic!("Expected Delay variant"),
@@ -2392,5 +2411,38 @@ mod proptests {
                 prop_assert!(tampered.find_duplicate_id().is_some());
             }
         }
+    }
+
+    #[test]
+    fn deep_continuation_chain_hashes_and_drops_iteratively() {
+        let mut head = crate::workflow::WorkflowContinuation::Task {
+            id: "t0".into(),
+            func: None,
+            timeout: None,
+            retry_policy: None,
+            version: None,
+            priority: None,
+            tags: vec![],
+            next: None,
+        };
+        for i in 1..400u32 {
+            head.append_to_chain(crate::workflow::WorkflowContinuation::Task {
+                id: format!("t{i}"),
+                func: None,
+                timeout: None,
+                retry_policy: None,
+                version: None,
+                priority: None,
+                tags: vec![],
+                next: None,
+            });
+        }
+        assert_eq!(head.max_depth(), 400);
+        let ser = head.to_serializable();
+        let hash1 = ser.compute_definition_hash();
+        let hash2 = ser.compute_definition_hash();
+        assert_eq!(hash1, hash2);
+        drop(ser);
+        drop(head);
     }
 }

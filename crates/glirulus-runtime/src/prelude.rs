@@ -6,8 +6,9 @@
 
 // Runtime types
 pub use crate::{
-    CheckpointingRunner, InProcessRunner, PooledWorker, PooledWorkerBuilder, RuntimeError,
-    WorkerHandle, WorkerObserver, WorkflowRunExt, WorkflowRunner,
+    BranchSelection, BranchSelector, CheckpointingRunner, DefaultBranchSelector, InProcessRunner,
+    PooledWorker, PooledWorkerBuilder, RuntimeError, WorkerHandle, WorkerObserver, WorkflowRunExt,
+    WorkflowRunner,
 };
 
 // Codecs

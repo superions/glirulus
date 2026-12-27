@@ -792,7 +792,7 @@ where
     /// On resume after `AtFork`, the backend snapshot contains sub-task results from
     /// the previous execution. This function loads the snapshot to skip cached tasks
     /// and parks at delays instead of sleeping through them.
-    #[allow(clippy::manual_async_fn, clippy::too_many_lines)]
+    #[allow(clippy::manual_async_fn)]
     fn execute_branch_with_checkpoint<C, M>(
         continuation: &WorkflowContinuation,
         input: Bytes,
@@ -805,8 +805,41 @@ where
         C: Codec + EnvelopeCodec + 'static,
         M: Send + Sync + 'static,
     {
+        Self::execute_branch_with_checkpoint_mode(
+            continuation,
+            input,
+            backend,
+            instance_id,
+            context,
+            true,
+        )
+    }
+
+    #[allow(clippy::manual_async_fn, clippy::too_many_lines)]
+    fn execute_branch_with_checkpoint_mode<C, M>(
+        continuation: &WorkflowContinuation,
+        input: Bytes,
+        backend: Arc<B>,
+        instance_id: Arc<str>,
+        context: WorkflowContext<C, M>,
+        use_cached_results: bool,
+    ) -> impl std::future::Future<Output = Result<Bytes, RuntimeError>> + Send + '_
+    where
+        B: 'static,
+        C: Codec + EnvelopeCodec + 'static,
+        M: Send + Sync + 'static,
+    {
         async move {
-            let mut snapshot = backend.load_snapshot(&instance_id).await?;
+            let mut snapshot = if use_cached_results {
+                backend.load_snapshot(&instance_id).await?
+            } else {
+                let mut s = backend.load_snapshot(&instance_id).await?;
+                let body_ser = continuation.to_serializable();
+                for tid in &body_ser.task_ids() {
+                    s.remove_task_result(&glirulus_core::TaskId::from(*tid));
+                }
+                s
+            };
 
             let mut current = continuation;
             let mut current_input = input;
@@ -977,11 +1010,11 @@ where
                                 .encode_branch_envelope(&key, &branch_output)
                                 .map_err(RuntimeError::from)?;
 
-                            snapshot.mark_task_completed(
-                                glirulus_core::TaskId::from(id),
-                                envelope_bytes.clone(),
-                            );
-                            backend.save_snapshot(&mut snapshot).await?;
+                            let branch_tid = glirulus_core::TaskId::from(id);
+                            snapshot.mark_task_completed(branch_tid, envelope_bytes.clone());
+                            backend
+                                .save_task_result(&instance_id, &branch_tid, envelope_bytes.clone())
+                                .await?;
 
                             Ok(ControlFlow::Continue(envelope_bytes))
                         }
@@ -1023,12 +1056,13 @@ where
                                 &cfg,
                                 current_input.clone(),
                                 |input| {
-                                    Box::pin(Self::execute_branch_with_checkpoint(
+                                    Box::pin(Self::execute_branch_with_checkpoint_mode(
                                         body,
                                         input,
                                         Arc::clone(&backend),
                                         instance_id.clone(),
                                         context.clone(),
+                                        false,
                                     ))
                                 },
                                 &mut hooks,
@@ -1052,11 +1086,11 @@ where
                             ))
                             .await?;
 
-                            snapshot.mark_task_completed(
-                                glirulus_core::TaskId::from(id),
-                                output.clone(),
-                            );
-                            backend.save_snapshot(&mut snapshot).await?;
+                            let child_tid = glirulus_core::TaskId::from(id);
+                            snapshot.mark_task_completed(child_tid, output.clone());
+                            backend
+                                .save_task_result(&instance_id, &child_tid, output.clone())
+                                .await?;
 
                             Ok(ControlFlow::Continue(output))
                         }

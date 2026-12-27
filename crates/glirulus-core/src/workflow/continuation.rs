@@ -601,24 +601,159 @@ impl WorkflowContinuation {
         }
     }
 
-    /// Append a new node to the end of this continuation chain.
-    ///
-    /// Recursively walks the chain to find the tail and attaches `new_node` there.
+    /// Append a new node to the end of this continuation chain iteratively.
     pub fn append_to_chain(&mut self, new_node: WorkflowContinuation) {
-        match self {
-            WorkflowContinuation::Task { next, .. }
-            | WorkflowContinuation::Delay { next, .. }
-            | WorkflowContinuation::AwaitSignal { next, .. }
-            | WorkflowContinuation::Branch { next, .. }
-            | WorkflowContinuation::Loop { next, .. }
-            | WorkflowContinuation::ChildWorkflow { next, .. } => match next {
-                Some(next_box) => next_box.append_to_chain(new_node),
-                None => *next = Some(Box::new(new_node)),
-            },
-            WorkflowContinuation::Fork { join, .. } => match join {
-                Some(join_box) => join_box.append_to_chain(new_node),
-                None => *join = Some(Box::new(new_node)),
-            },
+        let mut cursor = self;
+        loop {
+            let slot = match cursor {
+                WorkflowContinuation::Task { next, .. }
+                | WorkflowContinuation::Delay { next, .. }
+                | WorkflowContinuation::AwaitSignal { next, .. }
+                | WorkflowContinuation::Branch { next, .. }
+                | WorkflowContinuation::Loop { next, .. }
+                | WorkflowContinuation::ChildWorkflow { next, .. } => next,
+                WorkflowContinuation::Fork { join, .. } => join,
+            };
+            if let Some(next_box) = slot {
+                cursor = next_box;
+            } else {
+                *slot = Some(Box::new(new_node));
+                return;
+            }
+        }
+    }
+
+    /// Compute the maximum nesting/chain depth of this continuation tree iteratively.
+    #[must_use]
+    pub fn max_depth(&self) -> usize {
+        let mut max_d = 0usize;
+        let mut stack: Vec<(&WorkflowContinuation, usize)> = vec![(self, 1)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth > max_d {
+                max_d = depth;
+            }
+            let next_depth = depth.saturating_add(1);
+            match node {
+                WorkflowContinuation::Task { next, .. }
+                | WorkflowContinuation::Delay { next, .. }
+                | WorkflowContinuation::AwaitSignal { next, .. } => {
+                    if let Some(n) = next {
+                        stack.push((n, next_depth));
+                    }
+                }
+                WorkflowContinuation::Fork { branches, join, .. } => {
+                    for b in branches {
+                        stack.push((b, next_depth));
+                    }
+                    if let Some(j) = join {
+                        stack.push((j, next_depth));
+                    }
+                }
+                WorkflowContinuation::Branch {
+                    branches,
+                    default,
+                    next,
+                    ..
+                } => {
+                    for b in branches.values() {
+                        stack.push((b, next_depth));
+                    }
+                    if let Some(d) = default {
+                        stack.push((d, next_depth));
+                    }
+                    if let Some(n) = next {
+                        stack.push((n, next_depth));
+                    }
+                }
+                WorkflowContinuation::Loop { body, next, .. } => {
+                    stack.push((body, next_depth));
+                    if let Some(n) = next {
+                        stack.push((n, next_depth));
+                    }
+                }
+                WorkflowContinuation::ChildWorkflow { child, next, .. } => {
+                    stack.push((child, next_depth));
+                    if let Some(n) = next {
+                        stack.push((n, next_depth));
+                    }
+                }
+            }
+        }
+        max_d
+    }
+}
+
+/// Iterative drop prevents stack overflow on deeply chained or nested
+/// [`WorkflowContinuation`] trees.
+impl Drop for WorkflowContinuation {
+    fn drop(&mut self) {
+        let mut stack: Vec<WorkflowContinuation> = Vec::new();
+        let push_children =
+            |node: &mut WorkflowContinuation, stack: &mut Vec<WorkflowContinuation>| match node {
+                WorkflowContinuation::Task { next, .. }
+                | WorkflowContinuation::Delay { next, .. }
+                | WorkflowContinuation::AwaitSignal { next, .. } => {
+                    if let Some(n) = next.take() {
+                        stack.push(*n);
+                    }
+                }
+                WorkflowContinuation::Fork { branches, join, .. } => {
+                    for arc in std::mem::take(branches).into_vec() {
+                        if let Ok(inner) = std::sync::Arc::try_unwrap(arc) {
+                            stack.push(inner);
+                        }
+                    }
+                    if let Some(j) = join.take() {
+                        stack.push(*j);
+                    }
+                }
+                WorkflowContinuation::Branch {
+                    branches,
+                    default,
+                    next,
+                    ..
+                } => {
+                    for (_, b) in std::mem::take(branches) {
+                        stack.push(*b);
+                    }
+                    if let Some(d) = default.take() {
+                        stack.push(*d);
+                    }
+                    if let Some(n) = next.take() {
+                        stack.push(*n);
+                    }
+                }
+                WorkflowContinuation::Loop { body, next, .. } => {
+                    let dummy = WorkflowContinuation::Delay {
+                        id: String::new(),
+                        duration: std::time::Duration::ZERO,
+                        next: None,
+                    };
+                    let prev = std::mem::replace(body.as_mut(), dummy);
+                    stack.push(prev);
+                    if let Some(n) = next.take() {
+                        stack.push(*n);
+                    }
+                }
+                WorkflowContinuation::ChildWorkflow { child, next, .. } => {
+                    let dummy = std::sync::Arc::new(WorkflowContinuation::Delay {
+                        id: String::new(),
+                        duration: std::time::Duration::ZERO,
+                        next: None,
+                    });
+                    let prev_arc = std::mem::replace(child, dummy);
+                    if let Ok(inner) = std::sync::Arc::try_unwrap(prev_arc) {
+                        stack.push(inner);
+                    }
+                    if let Some(n) = next.take() {
+                        stack.push(*n);
+                    }
+                }
+            };
+
+        push_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            push_children(&mut node, &mut stack);
         }
     }
 }

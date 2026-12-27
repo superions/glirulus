@@ -276,7 +276,7 @@ pub(crate) fn resolve_join<'a, E: EnvelopeCodec>(
 /// # Errors
 ///
 /// Returns an error if serialization fails.
-pub fn serialize_branch_results<E: EnvelopeCodec>(
+pub fn serialize_branch_results<E: EnvelopeCodec + ?Sized>(
     branch_results: &[(String, Bytes)],
     codec: &E,
 ) -> Result<Bytes, RuntimeError> {
@@ -343,8 +343,44 @@ where
     Fut: Future<Output = Result<Bytes, BoxError>> + Send,
     E: EnvelopeCodec,
 {
-    // Load snapshot for checking cached results (populated on resume after AtFork)
-    let mut snapshot = backend.load_snapshot(instance_id).await?;
+    execute_branch_with_checkpointing_mode(
+        continuation,
+        input,
+        instance_id,
+        backend,
+        execute_task,
+        envelope_codec,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn execute_branch_with_checkpointing_mode<F, Fut, B, E>(
+    continuation: &WorkflowContinuation,
+    input: Bytes,
+    instance_id: &str,
+    backend: &B,
+    execute_task: &F,
+    envelope_codec: &E,
+    use_cached_results: bool,
+) -> Result<Bytes, RuntimeError>
+where
+    B: SnapshotStore,
+    F: Fn(&str, Bytes) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Bytes, BoxError>> + Send,
+    E: EnvelopeCodec,
+{
+    let mut snapshot = if use_cached_results {
+        backend.load_snapshot(instance_id).await?
+    } else {
+        let mut s = backend.load_snapshot(instance_id).await?;
+        let body_ser = continuation.to_serializable();
+        for tid in &body_ser.task_ids() {
+            s.remove_task_result(&glirulus_core::TaskId::from(*tid));
+        }
+        s
+    };
 
     let mut current = continuation;
     let mut current_input = input;
@@ -506,13 +542,14 @@ where
                         &cfg,
                         current_input.clone(),
                         |input| {
-                            Box::pin(execute_branch_with_checkpointing(
+                            Box::pin(execute_branch_with_checkpointing_mode(
                                 body,
                                 input,
                                 instance_id,
                                 backend,
                                 execute_task,
                                 envelope_codec,
+                                false,
                             ))
                         },
                         &mut hooks,
@@ -535,8 +572,11 @@ where
                     ))
                     .await?;
 
-                    snapshot.mark_task_completed(glirulus_core::TaskId::from(id), output.clone());
-                    backend.save_snapshot(&mut snapshot).await?;
+                    let child_tid = glirulus_core::TaskId::from(id);
+                    snapshot.mark_task_completed(child_tid, output.clone());
+                    backend
+                        .save_task_result(instance_id, &child_tid, output.clone())
+                        .await?;
 
                     Ok(ControlFlow::Continue(output))
                 }

@@ -60,10 +60,10 @@ pub struct PoolOptions {
 
 /// PostgreSQL persistence backend for Sayiir workflows.
 ///
-/// Generic over a [`Codec`](glirulus_core::codec::Codec) that determines how
-/// snapshots are serialized into the `BYTEA` column. Use `JsonCodec` for
-/// human-readable storage with Postgres-side queryability, or a binary codec
-/// for faster (de)serialization.
+/// Generic over a [`SnapshotCodec`](glirulus_core::codec::SnapshotCodec) that
+/// serializes durable workflow snapshots into the versioned `BYTEA` envelope
+/// (`JsonCodec` is the canonical durable snapshot codec; `RkyvCodec` is scoped
+/// to task-payload serialization).
 ///
 /// # Example (with `glirulus-runtime` JSON codec)
 ///
@@ -80,6 +80,7 @@ pub struct PoolOptions {
 pub struct PostgresBackend<C> {
     pub(crate) pool: PgPool,
     pub(crate) codec: C,
+    pub(crate) decode_limits: snapshot_format::DecodeLimits,
     pub(crate) wakeup: Arc<LazyWakeupListener>,
     pub(crate) eligible_definitions: Arc<std::sync::RwLock<Option<Vec<Vec<u8>>>>>,
     pub(crate) wait_arbitrator:
@@ -203,6 +204,7 @@ where
             wakeup: Arc::new(LazyWakeupListener::new(pool.clone())),
             pool,
             codec: C::default(),
+            decode_limits: snapshot_format::DecodeLimits::default(),
             eligible_definitions: Arc::new(std::sync::RwLock::new(None)),
             wait_arbitrator: Arc::new(std::sync::RwLock::new(None)),
         })
@@ -227,6 +229,14 @@ where
     #[must_use]
     pub fn with_wakeup_channel_capacity(self, capacity: usize) -> Self {
         self.wakeup.set_capacity(capacity);
+        self
+    }
+
+    /// Configure maximum framed snapshot and payload byte caps enforced when
+    /// decoding stored snapshots (default: 64 MiB).
+    #[must_use]
+    pub fn with_decode_limits(mut self, limits: snapshot_format::DecodeLimits) -> Self {
+        self.decode_limits = limits;
         self
     }
 
@@ -284,6 +294,7 @@ where
         Ok(Self {
             pool,
             codec: C::default(),
+            decode_limits: snapshot_format::DecodeLimits::default(),
             wakeup,
             eligible_definitions: Arc::new(std::sync::RwLock::new(None)),
             wait_arbitrator: Arc::new(std::sync::RwLock::new(None)),
@@ -344,7 +355,7 @@ where
     /// [`snapshot_format`](glirulus_core::snapshot_format) envelope, validate the
     /// codec id matches the configured codec, then decode the payload.
     pub(crate) fn decode(&self, data: &[u8]) -> Result<WorkflowSnapshot, BackendError> {
-        snapshot_format::decode_framed(&self.codec, data)
+        snapshot_format::decode_framed_with_limits(&self.codec, data, self.decode_limits)
             .map_err(|e| BackendError::Serialization(e.to_string()))
     }
 }
