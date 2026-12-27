@@ -1357,7 +1357,7 @@ mod tests {
         let wf2: SerializableWorkflow<_, u32> = WorkflowBuilder::new(ctx2)
             .with_registry()
             .then("step1", |i: u32| async move { Ok(i + 1) })
-            .delay("wait", Duration::from_mins(1))
+            .delay("wait", Duration::from_secs(60))
             .build()
             .unwrap();
 
@@ -1401,7 +1401,7 @@ mod tests {
         let ctx = WorkflowContext::new("test-workflow", Arc::new(DummyCodec), Arc::new(()));
         let workflow = WorkflowBuilder::new(ctx)
             .then("fetch", |i: u32| async move { Ok(i) })
-            .delay("wait_24h", Duration::from_hours(24))
+            .delay("wait_24h", Duration::from_secs(86400))
             .then("process", |i: u32| async move { Ok(i + 1) })
             .build()
             .unwrap();

@@ -103,7 +103,7 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
         let arbitrator = self
             .wait_arbitrator
             .read()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         match arbitrator {
             Some(arbitrator) => {
@@ -167,6 +167,9 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
 
     /// The caller holds acceptance/stop locks in this transaction.
     /// Consumed events retain identity for replay after a lost delivery acknowledgement.
+    /// # Errors
+    ///
+    /// Returns an error if validation, wait arbitration, or any PostgreSQL query fails.
     pub async fn send_correlated_event_in(
         &self,
         connection: &mut sqlx::PgConnection,
@@ -236,14 +239,13 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
                 return Ok(());
             }
         }
-        if let WaitResolution::Pending { deadline_at } = &resolution {
-            if let glirulus_core::snapshot::WorkflowSnapshotState::InProgress {
+        if let WaitResolution::Pending { deadline_at } = &resolution
+            && let glirulus_core::snapshot::WorkflowSnapshotState::InProgress {
                 position: glirulus_core::snapshot::ExecutionPosition::AtSignal { wake_at, .. },
                 ..
             } = &mut snapshot.state
-            {
-                *wake_at = *deadline_at;
-            }
+        {
+            *wake_at = *deadline_at;
         }
         // This flushes the preceding task's output before marking the signal task
         // complete; a snapshot carries only one unflushed output at a time.
@@ -265,7 +267,8 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
     ) -> Result<(), BackendError> {
         snapshot.mark_task_completed(signal_id, payload.clone());
         if let Some(task_id) = next_task_id {
-            snapshot.update_position(glirulus_core::snapshot::ExecutionPosition::AtTask { task_id });
+            snapshot
+                .update_position(glirulus_core::snapshot::ExecutionPosition::AtTask { task_id });
         } else {
             // Terminal state drops the task map. Flush this output first on the
             // same connection so output, snapshot and event consumption commit together.
@@ -383,7 +386,7 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
         let eligible = self
             .eligible_definitions
             .read()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let rows = sqlx::query(
       "SELECT s.instance_id,h.data FROM sayiir_workflow_snapshots s
@@ -569,7 +572,7 @@ where
                 let unarbitrated = self
                     .wait_arbitrator
                     .read()
-                    .unwrap_or_else(|error| error.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .is_none();
                 if unarbitrated {
                     // Plain FIFO consumption must not advance a different wait or
@@ -958,6 +961,9 @@ fn signal_resume_target(
 
 impl<C: codec::SnapshotCodec> PostgresBackend<C> {
     /// Admit a signal in the caller's transaction, preserving engine state validation.
+    /// # Errors
+    ///
+    /// Returns an error if the instance does not exist, rejects the signal, or the database write fails.
     pub async fn store_signal_in(
         &self,
         instance_id: &str,

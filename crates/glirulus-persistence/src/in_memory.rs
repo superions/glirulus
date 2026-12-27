@@ -490,7 +490,8 @@ impl TaskClaimStore for InMemoryBackend {
         let mut delay_advances: Vec<(Arc<str>, glirulus_core::TaskId)> = Vec::new();
         let mut delay_completions: Vec<(Arc<str>, glirulus_core::TaskId)> = Vec::new();
         // Signal-related advancements: (instance_id, signal_name, next_task_id_or_none)
-        let mut signal_advances: Vec<(Arc<str>, String, Option<glirulus_core::TaskId>)> = Vec::new();
+        let mut signal_advances: Vec<(Arc<str>, String, Option<glirulus_core::TaskId>)> =
+            Vec::new();
         // Signal timeout expirations: (instance_id, signal_id, next_task_id_or_none)
         let mut signal_timeout_advances: Vec<(Arc<str>, String, Option<glirulus_core::TaskId>)> =
             Vec::new();
@@ -749,6 +750,12 @@ impl TaskClaimStore for InMemoryBackend {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 mod tests {
     use super::*;
     use crate::backend::SignalStore;

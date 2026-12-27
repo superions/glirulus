@@ -76,8 +76,8 @@ pub fn gen_step_chain(steps: &[WorkflowStep]) -> syn::Result<TokenStream> {
     let mut tokens = TokenStream::new();
     let mut i = 0;
 
-    while i < steps.len() {
-        match &steps[i] {
+    while let Some(step) = steps.get(i) {
+        match step {
             WorkflowStep::Parallel { branches, span } => {
                 if branches.is_empty() {
                     return Err(err(*span, "parallel fork must have at least one branch"));
@@ -85,14 +85,12 @@ pub fn gen_step_chain(steps: &[WorkflowStep]) -> syn::Result<TokenStream> {
 
                 // Must be followed by a join step
                 let join_idx = i + 1;
-                if join_idx >= steps.len() {
+                let Some(join_step) = steps.get(join_idx) else {
                     return Err(err(
                         *span,
                         "parallel fork must be followed by a join step (e.g. `=> join_task`)",
                     ));
-                }
-
-                let join_step = &steps[join_idx];
+                };
 
                 // Generate fork branches
                 let mut fork_tokens = quote! { .fork() };
@@ -240,9 +238,9 @@ pub fn gen_step_chain(steps: &[WorkflowStep]) -> syn::Result<TokenStream> {
                     let key_expr = match key {
                         BranchArmKey::Literal(lit) => quote! { #lit },
                         BranchArmKey::Variant(variant) => {
-                            let ty = key_type
-                                .as_ref()
-                                .expect("BranchArmKey::Variant requires key_type");
+                            let ty = key_type.as_ref().ok_or_else(|| {
+                                err(*span, "BranchArmKey::Variant requires key_type")
+                            })?;
                             quote! {
                                 <#ty as ::glirulus_core::branch_key::BranchKey>::as_key(&#ty::#variant)
                             }

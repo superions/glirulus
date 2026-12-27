@@ -1,4 +1,11 @@
 #![deny(missing_docs)]
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 //! Procedural macros for the Glirulus durable workflow engine.
 //!
 //! Provides three macros that eliminate boilerplate when defining workflows:

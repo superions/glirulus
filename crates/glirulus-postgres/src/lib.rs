@@ -62,6 +62,8 @@
 
 #![deny(missing_docs)]
 #![deny(clippy::pedantic)]
+#![allow(clippy::duration_suboptimal_units)]
+#![forbid(unsafe_code)]
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,

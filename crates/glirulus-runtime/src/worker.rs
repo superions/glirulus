@@ -64,14 +64,14 @@ impl LiveWorkflowIndex {
     pub fn insert(&self, hash: glirulus_core::DefinitionHash, workflow: ExternalWorkflow) {
         self.0
             .write()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(hash, workflow);
     }
 
     fn get(&self, hash: &glirulus_core::DefinitionHash) -> Option<ExternalWorkflow> {
         self.0
             .read()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(hash)
             .cloned()
     }
@@ -218,9 +218,9 @@ where
             worker_id: worker_id.into(),
             backend: Arc::new(backend),
             registry: Arc::new(registry),
-            claim_ttl: Some(Duration::from_mins(5)), // Default 5 minutes
-            batch_size: NonZeroUsize::MIN,           // Default: fetch one task at a time (1)
-            aging_interval: Duration::from_mins(5),  // Default 5 minutes
+            claim_ttl: Some(Duration::from_secs(300)), // Default 5 minutes
+            batch_size: NonZeroUsize::MIN,             // Default: fetch one task at a time (1)
+            aging_interval: Duration::from_secs(300),  // Default 5 minutes
             tags: vec![],
         }
     }
@@ -315,13 +315,12 @@ where
             worker_id: None,
             backend,
             registry,
-            claim_ttl: Some(Duration::from_mins(5)),
+            claim_ttl: Some(Duration::from_secs(300)),
             batch_size: NonZeroUsize::MIN,
-            aging_interval: Duration::from_mins(5),
+            aging_interval: Duration::from_secs(300),
             tags: vec![],
         }
     }
-
 }
 
 /// Generate a default worker ID from `{hostname}-{pid}`.
@@ -531,12 +530,12 @@ mod tests {
         let registry = TaskRegistry::new();
         let worker = PooledWorker::builder(backend, registry)
             .worker_id("w1")
-            .claim_ttl(Some(Duration::from_mins(2)))
+            .claim_ttl(Some(Duration::from_secs(120)))
             .batch_size(NonZeroUsize::new(8).unwrap())
             .build();
 
         assert_eq!(worker.worker_id, "w1");
-        assert_eq!(worker.claim_ttl, Some(Duration::from_mins(2)));
+        assert_eq!(worker.claim_ttl, Some(Duration::from_secs(120)));
         assert_eq!(worker.batch_size.get(), 8);
     }
 

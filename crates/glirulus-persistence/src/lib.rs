@@ -1,4 +1,11 @@
 #![deny(missing_docs)]
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 //! Persistence layer for workflow execution state.
 //!
 //! This crate provides traits and implementations for persisting workflow

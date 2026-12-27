@@ -56,7 +56,7 @@ const RECONNECT_MIN_DELAY: Duration = Duration::from_secs(5);
 
 /// Ceiling on the reconnect delay — even after many failures the listener
 /// retries at least this often, so a recovered PG is picked up promptly.
-const RECONNECT_MAX_DELAY: Duration = Duration::from_mins(1);
+const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(60);
 
 /// Build the wakeup-hint payload for a snapshot, if it warrants a wake.
 /// Only `InProgress AtTask` qualifies — `find_hinted_task` targets a

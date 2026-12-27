@@ -1,6 +1,6 @@
 //! Durable snapshot wire format: a self-describing, versioned envelope.
 //!
-//! The durable PostgreSQL backend ([`glirulus-postgres`]) stores a workflow
+//! The durable `PostgreSQL` backend ([`glirulus-postgres`]) stores a workflow
 //! snapshot as an opaque byte blob. Historically that blob was *raw* codec
 //! output with no header, which meant the bytes could not be identified,
 //! version-checked, or safely migrated: a struct-layout change silently broke
@@ -223,7 +223,7 @@ pub fn unframe_snapshot_checked(
     Ok(frame)
 }
 
-/// Encode a [`WorkflowSnapshot`] with `codec` and wrap it in the v1 envelope.
+/// Encode a [`WorkflowSnapshot`](crate::snapshot::WorkflowSnapshot) with `codec` and wrap it in the v1 envelope.
 ///
 /// This is the single durable-encode boundary shared by every backend: the
 /// envelope's `codec_id` is taken from the codec itself, so a backend never
@@ -245,7 +245,7 @@ where
     Ok(frame_snapshot(codec.codec_id(), &payload))
 }
 
-/// Decode a [`WorkflowSnapshot`] from a v1-enveloped blob with `codec`.
+/// Decode a [`WorkflowSnapshot`](crate::snapshot::WorkflowSnapshot) from a v1-enveloped blob with `codec`.
 ///
 /// The shared durable-decode boundary: validates the envelope and that its
 /// `codec_id` matches `codec`, then decodes the payload. The

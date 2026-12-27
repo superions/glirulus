@@ -554,7 +554,7 @@ pub struct WorkflowSnapshot {
     pub trace_parent: Option<String>,
     /// Whether `last_completed_task_id`'s output still needs flushing to the
     /// backend's task sidecar. In-memory only; set by
-    /// [`mark_task_completed`](Self::mark_task_completed), cleared by the
+    /// [`Self::mark_task_completed`](Self::mark_task_completed), cleared by the
     /// backend after a durable write, and read by `save_snapshot` to skip
     /// re-shipping bytes on position-only saves. A loaded snapshot defaults to
     /// `false` (outputs already persisted). `pub` only so the struct stays
@@ -765,7 +765,7 @@ impl WorkflowSnapshot {
     }
 
     /// ID of the most recently completed task, if any. Set by
-    /// [`mark_task_completed`] and surfaced here so persistence
+    /// [`Self::mark_task_completed`] and surfaced here so persistence
     /// backends can write the just-completed output without scanning
     /// the entire `completed_tasks` map.
     #[must_use]

@@ -187,6 +187,9 @@ where
     }
 
     /// Attach a caller-managed pool/schema without running library DDL.
+    /// # Errors
+    ///
+    /// Returns an error if the PostgreSQL server version check or schema verification fails.
     pub async fn from_pool_without_migrations(pool: PgPool) -> Result<Self, BackendError> {
         check_pg_version(&pool).await?;
         sqlx::query("SELECT instance_id, history_version, definition_hash FROM sayiir_workflow_snapshots LIMIT 0")
@@ -208,7 +211,7 @@ where
         *self
             .eligible_definitions
             .write()
-            .unwrap_or_else(|error| error.into_inner()) = Some(
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
             hashes
                 .into_iter()
                 .map(|hash| hash.as_bytes().to_vec())
@@ -223,7 +226,7 @@ where
         *self
             .wait_arbitrator
             .write()
-            .unwrap_or_else(|error| error.into_inner()) = Some(arbitrator);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(arbitrator);
     }
 
     async fn init(pool: PgPool) -> Result<Self, BackendError> {

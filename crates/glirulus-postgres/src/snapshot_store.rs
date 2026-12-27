@@ -168,11 +168,13 @@ where
         let mut tx = self.pool.begin().await.map_err(PgError)?;
 
         for table in crate::WORKFLOW_CHILD_TABLES {
-            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE instance_id = $1")))
-                .bind(instance_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(PgError)?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE instance_id = $1"
+            )))
+            .bind(instance_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PgError)?;
         }
 
         let result = sqlx::query("DELETE FROM sayiir_workflow_snapshots WHERE instance_id = $1")
@@ -209,6 +211,9 @@ where
 // Explicit retry appends a checkpoint, retaining all prior history/results.
 impl<C: codec::SnapshotCodec> PostgresBackend<C> {
     /// Admission never rewinds a snapshot created concurrently by another caller.
+    /// # Errors
+    ///
+    /// Returns an error if snapshot validation, serialization, or the PostgreSQL write fails.
     pub async fn create_snapshot_if_absent(
         &self,
         snapshot: &mut WorkflowSnapshot,
@@ -217,6 +222,9 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
     }
 
     /// Create without rewinding a concurrent admission, inside the caller's transaction.
+    /// # Errors
+    ///
+    /// Returns an error if snapshot validation, serialization, or the PostgreSQL write fails.
     pub async fn create_snapshot_if_absent_in(
         &self,
         snapshot: &mut WorkflowSnapshot,
@@ -227,6 +235,9 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
     }
 
     /// Participate in the caller's existing transaction without owning its commit.
+    /// # Errors
+    ///
+    /// Returns an error if snapshot validation, serialization, or the PostgreSQL write fails.
     pub async fn restart_failed_snapshot_in(
         &self,
         snapshot: &mut WorkflowSnapshot,
@@ -237,12 +248,16 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
     }
 
     /// Restart a failed snapshot while retaining its prior history and task results.
+    /// # Errors
+    ///
+    /// Returns an error if snapshot validation, serialization, or the PostgreSQL write fails.
     pub async fn restart_failed_snapshot(
         &self,
         snapshot: &mut WorkflowSnapshot,
     ) -> Result<(), BackendError> {
         self.save_snapshot_mode(snapshot, true, false, None).await
     }
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn save_snapshot_mode(
         &self,
         snapshot: &mut WorkflowSnapshot,

@@ -38,6 +38,7 @@ impl<B> Clone for WorkerHandle<B> {
 
 impl<B> WorkerHandle<B> {
     /// Observe termination without taking ownership of the join future.
+    #[must_use]
     pub fn is_finished(&self) -> bool {
         self.inner.join_handle.try_lock().ok().is_some_and(|guard| {
             guard
@@ -47,6 +48,9 @@ impl<B> WorkerHandle<B> {
     }
 
     /// Bound shutdown and reap the aborted task before returning on expiry.
+    /// # Errors
+    ///
+    /// Returns an error if the worker task panicked, returned an error, or exceeded `deadline`.
     pub async fn shutdown_with_timeout(
         &self,
         deadline: Duration,
@@ -55,16 +59,15 @@ impl<B> WorkerHandle<B> {
         let Some(mut handle) = self.inner.join_handle.lock().await.take() else {
             return Ok(());
         };
-        match time::timeout(deadline, &mut handle).await {
-            Ok(result) => result?,
-            Err(_) => {
-                handle.abort();
-                let _ = handle.await;
-                Err(glirulus_persistence::BackendError::Backend(
-                    "worker shutdown deadline exceeded".into(),
-                )
-                .into())
-            }
+        if let Ok(result) = time::timeout(deadline, &mut handle).await {
+            result?
+        } else {
+            handle.abort();
+            let _ = handle.await;
+            Err(glirulus_persistence::BackendError::Backend(
+                "worker shutdown deadline exceeded".into(),
+            )
+            .into())
         }
     }
 

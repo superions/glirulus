@@ -353,7 +353,7 @@ where
             .bind(
                 self.eligible_definitions
                     .read()
-                    .unwrap_or_else(|error| error.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone(),
             );
         if !worker_tags.is_empty() {

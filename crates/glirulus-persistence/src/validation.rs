@@ -34,6 +34,12 @@ pub fn validate_signal_allowed(status: &str, kind: SignalKind) -> Result<(), Bac
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 mod tests {
     use super::*;
 

@@ -194,6 +194,7 @@ impl ResumeParkedPosition {
     /// paused, or still waiting). Returns `Ok(None)` when the parked position has
     /// expired and the snapshot has been advanced — the caller should proceed with
     /// normal execution.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn resolve<B: SignalStore>(
         self,
         snapshot: &mut WorkflowSnapshot,

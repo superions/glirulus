@@ -501,10 +501,10 @@ where
                         Self::set_position_at(chosen, snapshot)?;
                     } else if Self::find_task_id_in_continuation(chosen, completed_task_id) {
                         Self::update_position_after_task(chosen, completed_task_id, snapshot)?;
-                        if Self::is_workflow_complete(chosen, snapshot) {
-                            if let Some(next_cont) = next {
-                                Self::set_position_at(next_cont, snapshot)?;
-                            }
+                        if Self::is_workflow_complete(chosen, snapshot)
+                            && let Some(next_cont) = next
+                        {
+                            Self::set_position_at(next_cont, snapshot)?;
                         }
                     } else if let Some(next_cont) = next {
                         Self::update_position_after_task(next_cont, completed_task_id, snapshot)?;
