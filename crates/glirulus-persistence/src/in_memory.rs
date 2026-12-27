@@ -512,11 +512,7 @@ impl SignalStore for InMemoryBackend {
                 }
             }
         }
-        if !transitioned {
-            return Ok(false);
-        }
-
-        Ok(true)
+        Ok(transitioned)
     }
 
     // Override check_and_pause for more efficient locking.
