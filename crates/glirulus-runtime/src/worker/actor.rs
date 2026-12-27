@@ -105,7 +105,7 @@ impl<B> WorkerHandle<B> {
     /// Observe termination without taking ownership of the join future.
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.inner.join_handle.try_lock().ok().is_some_and(|guard| {
+        self.inner.join_handle.try_lock().is_ok_and(|guard| {
             guard
                 .as_ref()
                 .is_none_or(tokio::task::JoinHandle::is_finished)

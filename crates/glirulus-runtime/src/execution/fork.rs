@@ -54,11 +54,8 @@ pub(crate) fn collect_cached_branches(
     for branch in branches {
         let branch_name = branch.id().to_string();
         let branch_hash = glirulus_core::TaskId::from(branch_name.as_str());
-        if let Some(result) = snapshot.get_task_result(&branch_hash) {
-            results.push((branch_name, result.output.clone()));
-        } else {
-            return None;
-        }
+        let result = snapshot.get_task_result(&branch_hash)?;
+        results.push((branch_name, result.output.clone()));
     }
     Some(results)
 }
