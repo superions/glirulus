@@ -17,7 +17,7 @@
 edition = "2024"
 rust-version = "1.95"
 name = "glirulus-persistence"
-version = "2.0.0"
+version = "2.1.0"
 authors = ["Yacine Bouraoui <ybsoft2011@live.com>"]
 build = false
 autolib = false
@@ -67,7 +67,7 @@ default-features = false
 
 
 [dependencies.glirulus-core]
-version = "=2.0.0"
+version = "=2.1.0"
 path = "../glirulus-core"
 default-features = false
 
@@ -75,9 +75,8 @@ default-features = false
 version = "2"
 
 [dev-dependencies.tokio]
-version = "1"
+version = "1.55"
 features = [
-    "rt",
     "rt",
     "macros",
 ]

@@ -144,10 +144,11 @@ read_published() {
 }
 
 helper=(python3 "$root/scripts/release-cohort.py")
-version=2.0.0
 packages=(glirulus-core glirulus-persistence glirulus-macros glirulus-runtime glirulus-postgres)
 assert_revision
 run "${helper[@]}" source --revision "$revision" --output "$target/release-source.json"
+run python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$target/release-source.json" > "$target/release-version.txt"
+IFS= read -r version < "$target/release-version.txt"
 run cargo metadata --locked --format-version 1 --no-deps > /dev/null
 assert_revision
 

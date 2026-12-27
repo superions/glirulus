@@ -156,7 +156,11 @@ async fn save_snapshot_does_not_resurrect_terminal_state() {
     stale.update_position(ExecutionPosition::AtTask {
         task_id: glirulus_core::TaskId::from("step-2"),
     });
-    backend.save_snapshot(&mut stale).await.unwrap();
+    let err = backend.save_snapshot(&mut stale).await.unwrap_err();
+    assert!(
+        err.to_string().contains("terminal"),
+        "expected explicit rejection on terminal overwrite, got: {err}"
+    );
 
     // The terminal state must survive.
     let loaded = backend.load_snapshot("test-terminal").await.unwrap();
@@ -250,7 +254,7 @@ async fn history_is_canonical_data_column_stays_null() {
         .await
         .unwrap();
 
-    let snap: (Option<Vec<u8>>, i32, Option<Vec<u8>>) = sqlx::query_as(
+    let snap: (Option<Vec<u8>>, i64, Option<Vec<u8>>) = sqlx::query_as(
         "SELECT data, history_version, data_hash
          FROM sayiir_workflow_snapshots WHERE instance_id = $1",
     )
@@ -267,7 +271,7 @@ async fn history_is_canonical_data_column_stays_null() {
     let snap_hash = snap.2.expect("snapshots.data_hash must be populated");
 
     // Both history rows carry the encoded blob and matching SHA-256.
-    let history: Vec<(i32, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+    let history: Vec<(i64, Vec<u8>, Vec<u8>)> = sqlx::query_as(
         "SELECT version, data, data_hash
          FROM sayiir_workflow_snapshot_history
          WHERE instance_id = $1

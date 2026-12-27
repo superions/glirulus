@@ -5,7 +5,7 @@
 edition = "2024"
 rust-version = "1.95"
 name = "glirulus-postgres"
-version = "2.0.0"
+version = "2.1.0"
 authors = ["Yacine Bouraoui <ybsoft2011@live.com>"]
 build = false
 autolib = false
@@ -43,6 +43,8 @@ path = "tests/integration.rs"
 
 [dependencies.backon]
 version = "1"
+features = ["tokio-sleep"]
+default-features = false
 
 [dependencies.bytes]
 version = "1"
@@ -61,16 +63,16 @@ default-features = false
 version = "0.12"
 
 [dependencies.glirulus-core]
-version = "=2.0.0"
+version = "=2.1.0"
 path = "../glirulus-core"
 default-features = false
 
 [dependencies.glirulus-persistence]
-version = "=2.0.0"
+version = "=2.1.0"
 path = "../glirulus-persistence"
 
 [dependencies.sha2]
-version = "0.10"
+version = "0.11"
 
 [dependencies.sqlx]
 version = "0.9"
@@ -84,9 +86,8 @@ features = [
 version = "2"
 
 [dependencies.tokio]
-version = "1"
+version = "1.55"
 features = [
-    "rt",
     "rt",
     "time",
 ]
@@ -101,30 +102,30 @@ version = "0.1"
 # Development dependencies restored from upstream commit
 # 7e6318225398ad7a418efb866156d2cc327ee43f; absent in the published manifest.
 [dev-dependencies.tokio]
-version = "1"
+version = "1.55"
 features = ["rt", "rt-multi-thread", "macros"]
 
 [dev-dependencies.glirulus-core]
-version = "=2.0.0"
+version = "=2.1.0"
 path = "../glirulus-core"
 default-features = false
 
 [dev-dependencies.glirulus-runtime]
-version = "=2.0.0"
+version = "=2.1.0"
 path = "../glirulus-runtime"
 default-features = false
 features = ["rkyv", "json", "macros"]
 
 [dev-dependencies.serde_json]
-version = "1"
+version = "1.0.157"
 
 [dev-dependencies.bytes]
 version = "1"
 features = ["serde"]
 
 [dev-dependencies.testcontainers]
-version = "0.27"
+version = "0.29"
 
 [dev-dependencies.testcontainers-modules]
-version = "0.15"
+version = "0.16"
 features = ["postgres"]

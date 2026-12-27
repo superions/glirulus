@@ -17,7 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
-VERSION = "2.0.0"
+SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
 REPOSITORY = "https://github.com/superions/glirulus"
 UPSTREAM_REVISION = "7e6318225398ad7a418efb866156d2cc327ee43f"
 ARCHIVES = {
@@ -108,9 +108,9 @@ def dependencies(manifest):
         yield from dependencies(target)
 
 
-def validate_manifest(name, manifest, packaged=False):
+def validate_manifest(name, manifest, version, packaged=False):
     package = manifest.get("package", {})
-    require(package.get("name") == name and package.get("version") == VERSION, f"Wrong identity/version: {name}")
+    require(package.get("name") == name and package.get("version") == version, f"Wrong identity/version: {name}")
     require(manifest.get("lib", {}).get("name") == name.replace("-", "_"), f"Wrong library identity: {name}")
     require(package.get("repository") == REPOSITORY and package.get("homepage") == REPOSITORY, f"Wrong repository metadata: {name}")
     require(package.get("documentation") == f"https://docs.rs/{name}", f"Wrong documentation metadata: {name}")
@@ -126,7 +126,7 @@ def validate_manifest(name, manifest, packaged=False):
         require("path" not in spec or dependency in ARCHIVES, f"Unexpected local dependency: {name}")
         if actual.startswith("glirulus") or dependency.startswith("glirulus"):
             require(dependency in ARCHIVES and actual == dependency, f"Engine package alias: {name}")
-            require(spec.get("version") == f"={VERSION}", f"Non-exact sibling version: {name} -> {dependency}")
+            require(spec.get("version") == f"={version}", f"Non-exact sibling version: {name} -> {dependency}")
             require("registry" not in spec and "registry-index" not in spec, f"Alternate sibling registry: {name}")
             if packaged:
                 require("path" not in spec, f"Packaged sibling path: {name} -> {dependency}")
@@ -180,13 +180,16 @@ def source(revision):
     require(set(workspace.get("workspace", {}).get("members", [])) == {f"crates/{name}" for name in ARCHIVES}, "Workspace must contain the five selected packages")
     require(not workspace.get("patch") and not workspace.get("replace"), "Workspace source replacements are forbidden")
     require(not workspace["workspace"].get("dependencies"), "Use explicit auditable sibling edges")
+    core_manifest = tomllib.loads(committed("crates/glirulus-core/Cargo.toml").decode())
+    version = core_manifest.get("package", {}).get("version", "")
+    require(bool(SEMVER_RE.fullmatch(version)), f"Invalid workspace version in glirulus-core: {version!r}")
     lock = tomllib.loads(committed("Cargo.lock").decode())
     engines = []
     for package in lock.get("package", []):
         require(not package["name"].startswith("sayiir"), "Upstream engine remains in Cargo.lock")
         require(not package.get("source", "").startswith("git+"), "Git source remains in Cargo.lock")
         if package["name"].startswith("glirulus"):
-            require(package["name"] in ARCHIVES and package["version"] == VERSION and "source" not in package, "Wrong locked engine identity/source")
+            require(package["name"] in ARCHIVES and package["version"] == version and "source" not in package, "Wrong locked engine identity/source")
             engines.append(package["name"])
     require(sorted(engines) == sorted(ARCHIVES), "Cargo.lock must have one copy of every engine package")
     packages = {}
@@ -197,14 +200,15 @@ def source(revision):
         for required in ("Cargo.toml", "README.md", "LICENSE", "NOTICE", "src/lib.rs"):
             require(required in files, f"Missing {required}: {name}")
         manifest = tomllib.loads(files["Cargo.toml"].decode())
-        validate_manifest(name, manifest)
+        validate_manifest(name, manifest, version)
         validate_legal(name, files)
         includes = manifest["package"].get("include", [])
         require({"src/**", "README.md", "LICENSE", "NOTICE"}.issubset(includes), f"Incomplete package inclusion: {name}")
         if name == "glirulus-postgres":
             require("migrations/**" in includes and "tests/**" in includes, "PostgreSQL migration/test packaging is incomplete")
             migrations = sorted(path for path in files if path.startswith("migrations/") and path.endswith(".sql"))
-            require(len(migrations) == 10 and [int(Path(p).name.split("_")[0]) for p in migrations] == list(range(1, 11)), "Expected PostgreSQL migrations 001 through 010")
+            mig_nums = [int(Path(p).name.split("_")[0]) for p in migrations]
+            require(len(migrations) >= 11 and mig_nums == list(range(1, len(migrations) + 1)), f"Expected contiguous PostgreSQL migrations 001 through {len(migrations):03d} (>= 011)")
             require(any(t.get("name") == "integration" and t.get("path") == "tests/integration.rs" for t in manifest.get("test", [])), "PostgreSQL integration target is not explicit")
         if name == "glirulus-runtime":
             require("tests/**" in includes, "Runtime consumer test must be packaged")
@@ -212,11 +216,11 @@ def source(revision):
             require("examples/**" in includes and "examples/basic.rs" in files, "Runtime quick start must be packaged")
         packages[name] = files
     unchanged_checkpoint(revision)
-    return revision, packages
+    return revision, version, packages
 
 
 def package_cohort(revision, package_dir, *, establish):
-    revision, sources = source(revision)
+    revision, version, sources = source(revision)
     witness = ROOT / f"target/release-cohort/cohort-{revision}.json"
     require(not witness.is_symlink(), "Pinned cohort witness must not be a symlink")
     witness = target_path(witness)
@@ -225,10 +229,10 @@ def package_cohort(revision, package_dir, *, establish):
         require(witness.is_file() and not witness.is_symlink(), "Prepare and pin the reviewed package cohort before registry validation")
         pinned = witness.read_bytes()
     package_dir = Path(package_dir).resolve()
-    cohort = {"release_commit": revision, "version": VERSION, "registry_verified": False, "packages": []}
+    cohort = {"release_commit": revision, "version": version, "registry_verified": False, "packages": []}
     generated = {"Cargo.toml", "Cargo.toml.orig", ".cargo_vcs_info.json", "Cargo.lock"}
     for name, files in sources.items():
-        archive = package_dir / f"{name}-{VERSION}.crate"
+        archive = package_dir / f"{name}-{version}.crate"
         require(archive.is_file() and not archive.is_symlink(), f"Missing package archive: {name}")
         with archive.open("rb") as handle:
             archive_data = handle.read(32 * 1024 * 1024 + 1)
@@ -242,7 +246,7 @@ def package_cohort(revision, package_dir, *, establish):
             for entry_count, member in enumerate(tar, 1):
                 require(entry_count <= 4096, f"Too many package archive entries: {name}")
                 path = PurePosixPath(member.name)
-                require(path.parts and not path.is_absolute() and ".." not in path.parts and path.parts[0] == f"{name}-{VERSION}", f"Unsafe archive path: {name}")
+                require(path.parts and not path.is_absolute() and ".." not in path.parts and path.parts[0] == f"{name}-{version}", f"Unsafe archive path: {name}")
                 if member.isdir():
                     continue
                 require(member.isfile() and 0 <= member.size <= 16 * 1024 * 1024, f"Unexpected archive entry: {name}")
@@ -251,7 +255,7 @@ def package_cohort(revision, package_dir, *, establish):
                 packed[relative] = tar.extractfile(member).read()
         for required in generated | {"LICENSE", "NOTICE", "README.md", "src/lib.rs"}:
             require(required in packed, f"Missing packaged {required}: {name}")
-        validate_manifest(name, tomllib.loads(packed["Cargo.toml"].decode()), packaged=True)
+        validate_manifest(name, tomllib.loads(packed["Cargo.toml"].decode()), version, packaged=True)
         validate_legal(name, packed)
         locked_engines = []
         for package in tomllib.loads(packed["Cargo.lock"].decode()).get("package", []):
@@ -259,7 +263,7 @@ def package_cohort(revision, package_dir, *, establish):
             require(not dependency.startswith("sayiir"), f"Upstream package in archive lock: {name}")
             require(not package.get("source", "").startswith("git+"), f"Git source in archive lock: {name}")
             if dependency.startswith("glirulus"):
-                require(dependency in ARCHIVES and package["version"] == VERSION, f"Wrong engine version in archive lock: {name}")
+                require(dependency in ARCHIVES and package["version"] == version, f"Wrong engine version in archive lock: {name}")
                 registry_source = package.get("source") == "registry+https://github.com/rust-lang/crates.io-index"
                 require(registry_source or (dependency == name and "source" not in package), f"Non-registry sibling in archive lock: {name} -> {dependency}")
                 locked_engines.append(dependency)
@@ -275,7 +279,7 @@ def package_cohort(revision, package_dir, *, establish):
         for path in files:
             if path.startswith(("src/", "tests/", "examples/", "migrations/")) or path in {"README.md", "LICENSE", "NOTICE"}:
                 require(packed.get(path) == files[path], f"Committed package input omitted: {name}/{path}")
-        cohort["packages"].append({"name": name, "version": VERSION, "archive_sha256": hashlib.sha256(archive_data).hexdigest(), "archive_bytes": len(archive_data)})
+        cohort["packages"].append({"name": name, "version": version, "archive_sha256": hashlib.sha256(archive_data).hexdigest(), "archive_bytes": len(archive_data)})
     unchanged_checkpoint(revision)
     # Registry resumption requires the original witness and cannot create one.
     if establish:
@@ -311,9 +315,9 @@ def public_json(path, *, missing=False):
     return None if data is None else json.loads(data)
 
 
-def registry_package(name, owner_id, pin, package_dir):
+def registry_package(name, target_version, owner_id, pin, package_dir):
     metadata = public_json(f"crates/{name}", missing=True)
-    result = {"name": name, "version": VERSION, "published": False}
+    result = {"name": name, "version": target_version, "published": False}
     if metadata is None:
         result["name_status"] = "absent_public_record"
         return result
@@ -322,16 +326,16 @@ def registry_package(name, owner_id, pin, package_dir):
     owners = public_json(f"crates/{name}/owner_user")["users"]
     require(any(owner.get("kind") == "user" and owner.get("id") == owner_id for owner in owners), f"Intended account is not a public individual owner of {name}")
     result["name_status"] = "intended_account_is_public_owner"
-    selected = public_json(f"crates/{name}/{VERSION}", missing=True)
+    selected = public_json(f"crates/{name}/{target_version}", missing=True)
     if selected is None:
         return result
     version = selected["version"]
-    require(version["crate"] == name and version["num"] == VERSION, f"Wrong registry version identity: {name}")
+    require(version["crate"] == name and version["num"] == target_version, f"Wrong registry version identity: {name}")
     require(version.get("yanked") is False, f"Selected registry version is yanked: {name}")
     require(version["checksum"] == pin["archive_sha256"], f"Published version checksum differs from reviewed cohort: {name}")
-    downloaded = public_get(f"https://static.crates.io/crates/{name}/{name}-{VERSION}.crate", limit=32 * 1024 * 1024)
+    downloaded = public_get(f"https://static.crates.io/crates/{name}/{name}-{target_version}.crate", limit=32 * 1024 * 1024)
     require(len(downloaded) == pin["archive_bytes"] and hashlib.sha256(downloaded).hexdigest() == pin["archive_sha256"], f"Published archive differs from reviewed cohort: {name}")
-    local = Path(package_dir).resolve() / f"{name}-{VERSION}.crate"
+    local = Path(package_dir).resolve() / f"{name}-{target_version}.crate"
     require(downloaded == local.read_bytes(), f"Published archive and local reviewed bytes differ: {name}")
     result.update(published=True, archive_sha256=pin["archive_sha256"])
     return result
@@ -348,9 +352,10 @@ def registry(revision, package_dir, owner, name=None):
     require(isinstance(account.get("id"), int) and account.get("login", "").casefold() == owner.casefold(), "Public intended account identity does not match --owner")
     names = [name] if name else list(ARCHIVES)
     pins = {package["name"]: package for package in cohort["packages"]}
-    packages = [registry_package(selected, account["id"], pins[selected], package_dir) for selected in names]
+    target_version = cohort["version"]
+    packages = [registry_package(selected, target_version, account["id"], pins[selected], package_dir) for selected in names]
     for pin in cohort["packages"]:
-        archive = Path(package_dir).resolve() / f"{pin['name']}-{VERSION}.crate"
+        archive = Path(package_dir).resolve() / f"{pin['name']}-{target_version}.crate"
         with archive.open("rb") as handle:
             data = handle.read(pin["archive_bytes"] + 1)
         require(len(data) == pin["archive_bytes"] and hashlib.sha256(data).hexdigest() == pin["archive_sha256"], f"Local archive changed during registry validation: {pin['name']}")
@@ -358,7 +363,7 @@ def registry(revision, package_dir, owner, name=None):
     require(witness.read_bytes() == original_witness, "Pinned release cohort changed during registry validation")
     # Public ownership is evidence about the name, never the active Cargo identity
     # or token scopes. The publisher requires separate operator confirmation.
-    result = {"release_commit": revision, "version": VERSION, "owner": owner,
+    result = {"release_commit": revision, "version": target_version, "owner": owner,
               "owner_id": account["id"], "public_preflight_passed": True,
               "authenticated_account_unproven": True, "packages": packages,
               "complete": all(package["published"] for package in packages)}
@@ -382,8 +387,8 @@ def main():
             command.add_argument("--name", choices=list(ARCHIVES), required=True)
     args = parser.parse_args()
     if args.mode == "source":
-        revision, _ = source(args.revision)
-        result = {"release_commit": revision, "version": VERSION, "packages": list(ARCHIVES), "registry_verified": False}
+        revision, version, _ = source(args.revision)
+        result = {"release_commit": revision, "version": version, "packages": list(ARCHIVES), "registry_verified": False}
     elif args.mode == "packages":
         result = package_cohort(args.revision, args.package_dir, establish=True)
     else:

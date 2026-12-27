@@ -17,7 +17,7 @@
 edition = "2024"
 rust-version = "1.95"
 name = "glirulus-macros"
-version = "2.0.0"
+version = "2.1.0"
 authors = ["Yacine Bouraoui <ybsoft2011@live.com>"]
 build = false
 autolib = false
@@ -52,7 +52,7 @@ path = "src/lib.rs"
 proc-macro = true
 
 [dependencies.darling]
-version = "0.23"
+version = "0.24"
 
 [dependencies.proc-macro2]
 version = "1.0"
@@ -62,7 +62,5 @@ version = "1.0"
 
 [dependencies.syn]
 version = "2.0"
-features = ["full"]
+features = ["full", "extra-traits"]
 
-[dev-dependencies.trybuild]
-version = "1"

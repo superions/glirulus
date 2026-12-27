@@ -5,7 +5,7 @@
 edition = "2024"
 rust-version = "1.95"
 name = "glirulus-runtime"
-version = "2.0.0"
+version = "2.1.0"
 authors = ["Yacine Bouraoui <ybsoft2011@live.com>"]
 build = false
 autolib = false
@@ -104,16 +104,16 @@ version = "0.3"
 version = "0.4"
 
 [dependencies.opentelemetry]
-version = "0.32"
+version = "0.33"
 optional = true
 
 [dependencies.opentelemetry-otlp]
-version = "0.32"
+version = "0.33"
 features = ["grpc-tonic"]
 optional = true
 
 [dependencies.opentelemetry_sdk]
-version = "0.32"
+version = "0.33"
 features = ["rt-tokio"]
 optional = true
 
@@ -127,18 +127,18 @@ features = [
 optional = true
 
 [dependencies.glirulus-core]
-version = "=2.0.0"
+version = "=2.1.0"
 path = "../glirulus-core"
 features = ["tokio"]
 default-features = false
 
 [dependencies.glirulus-macros]
-version = "=2.0.0"
+version = "=2.1.0"
 path = "../glirulus-macros"
 optional = true
 
 [dependencies.glirulus-persistence]
-version = "=2.0.0"
+version = "=2.1.0"
 path = "../glirulus-persistence"
 
 [dependencies.serde]
@@ -149,14 +149,14 @@ features = [
 ]
 
 [dependencies.serde_json]
-version = "1"
+version = "1.0.157"
 optional = true
 
 [dependencies.thiserror]
 version = "2"
 
 [dependencies.tokio]
-version = "1"
+version = "1.55"
 features = [
     "rt",
     "time",
@@ -168,7 +168,7 @@ features = [
 version = "0.1"
 
 [dependencies.tracing-opentelemetry]
-version = "0.33"
+version = "0.34"
 optional = true
 
 [dependencies.tracing-subscriber]
@@ -184,4 +184,4 @@ optional = true
 version = "1"
 
 [dev-dependencies.serde_json]
-version = "1"
+version = "1.0.157"

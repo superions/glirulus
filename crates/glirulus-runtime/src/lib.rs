@@ -24,8 +24,8 @@
 //!
 //! ```toml
 //! [dependencies]
-//! glirulus-core = "=1.0.0-glirulus.1"
-//! glirulus-runtime = "=1.0.0-glirulus.1"
+//! glirulus-core = "=2.1.0"
+//! glirulus-runtime = "=2.1.0"
 //! ```
 //!
 //! # Execution Strategies

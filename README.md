@@ -41,8 +41,8 @@ For a minimal JSON consumer:
 
 ```toml
 [dependencies]
-glirulus-core = { version = "=2.0.0", default-features = false, features = ["tokio"] }
-glirulus-runtime = { version = "=2.0.0", default-features = false, features = ["json"] }
+glirulus-core = { version = "=2.1.0", default-features = false, features = ["tokio"] }
+glirulus-runtime = { version = "=2.1.0", default-features = false, features = ["json"] }
 tokio = { version = "1", features = ["rt", "macros"] }
 ```
 
@@ -66,7 +66,7 @@ This comparison uses the published **Sayiir 1.0.0 archives**, preserved in the
 It does not describe later Sayiir releases. The workflow builder, macros, codecs,
 checkpointing, PostgreSQL backend and basic worker model are inherited features.
 
-| Capability | Original Sayiir 1.0.0 | Glirulus 1.0.0 |
+| Capability | Original Sayiir 1.0.0 | Glirulus 2.1.0 |
 | --- | --- | --- |
 | Typed workflows, macros, JSON snapshots + JSON/rkyv task payloads, PostgreSQL checkpoints | Included | Retained |
 | Attach an existing PostgreSQL pool without library DDL | Connection setup runs library migrations; no attach-only constructor | `from_pool_without_migrations`; caller supplies the schema |
@@ -91,15 +91,15 @@ schema and retain its own migration authority.
 
 ## Packages
 
-All five packages use version **2.0.0** and exact sibling version requirements.
+All five packages use version **2.1.0** and exact sibling version requirements.
 
 | Package | Purpose | API reference |
 | --- | --- | --- |
-| [`glirulus-core`](https://crates.io/crates/glirulus-core/2.0.0) | Workflow definitions, builders, task contracts and snapshots | [Docs.rs](https://docs.rs/glirulus-core/2.0.0/glirulus_core/) |
-| [`glirulus-persistence`](https://crates.io/crates/glirulus-persistence/2.0.0) | Storage traits and in-memory backend | [Docs.rs](https://docs.rs/glirulus-persistence/2.0.0/glirulus_persistence/) |
-| [`glirulus-macros`](https://crates.io/crates/glirulus-macros/2.0.0) | Task, workflow and branch-key generation | [Docs.rs](https://docs.rs/glirulus-macros/2.0.0/glirulus_macros/) |
-| [`glirulus-runtime`](https://crates.io/crates/glirulus-runtime/2.0.0) | Runners, checkpoints, pooled workers and codecs | [Docs.rs](https://docs.rs/glirulus-runtime/2.0.0/glirulus_runtime/) |
-| [`glirulus-postgres`](https://crates.io/crates/glirulus-postgres/2.0.0) | PostgreSQL persistence and transactional integration | [Docs.rs](https://docs.rs/glirulus-postgres/2.0.0/glirulus_postgres/) |
+| [`glirulus-core`](https://crates.io/crates/glirulus-core/2.1.0) | Workflow definitions, builders, task contracts and snapshots | [Docs.rs](https://docs.rs/glirulus-core/2.1.0/glirulus_core/) |
+| [`glirulus-persistence`](https://crates.io/crates/glirulus-persistence/2.1.0) | Storage traits and in-memory backend | [Docs.rs](https://docs.rs/glirulus-persistence/2.1.0/glirulus_persistence/) |
+| [`glirulus-macros`](https://crates.io/crates/glirulus-macros/2.1.0) | Task, workflow and branch-key generation | [Docs.rs](https://docs.rs/glirulus-macros/2.1.0/glirulus_macros/) |
+| [`glirulus-runtime`](https://crates.io/crates/glirulus-runtime/2.1.0) | Runners, checkpoints, pooled workers and codecs | [Docs.rs](https://docs.rs/glirulus-runtime/2.1.0/glirulus_runtime/) |
+| [`glirulus-postgres`](https://crates.io/crates/glirulus-postgres/2.1.0) | PostgreSQL persistence and transactional integration | [Docs.rs](https://docs.rs/glirulus-postgres/2.1.0/glirulus_postgres/) |
 
 ## Development and licensing
 
