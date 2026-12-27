@@ -199,91 +199,6 @@ impl TaskWakeupHint {
     }
 }
 
-#[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
-mod hint_tests {
-    use super::{MAX_WAKEUP_PAYLOAD_BYTES, MAX_WAKEUP_TAGS, TaskWakeupHint};
-
-    fn sample() -> TaskWakeupHint {
-        TaskWakeupHint {
-            instance_id: "wf-abc-123".to_string(),
-            task_id: [0x42; 32],
-            definition_hash: [0xab; 32],
-            tags: vec!["gpu".to_string(), "cuda-12".to_string()],
-        }
-    }
-
-    #[test]
-    fn roundtrip() {
-        let hint = sample();
-        let encoded = hint.encode();
-        let decoded = TaskWakeupHint::decode(&encoded).expect("roundtrip");
-        assert_eq!(hint, decoded);
-    }
-
-    #[test]
-    fn roundtrip_empty_tags() {
-        let mut hint = sample();
-        hint.tags.clear();
-        let decoded = TaskWakeupHint::decode(&hint.encode()).unwrap();
-        assert_eq!(hint, decoded);
-    }
-
-    #[test]
-    fn rejects_garbage_payload() {
-        assert!(TaskWakeupHint::decode("not base64!@#").is_err());
-        assert!(TaskWakeupHint::decode("").is_err());
-    }
-
-    #[test]
-    fn rejects_unknown_version() {
-        use base64::Engine;
-        let buf = vec![99u8, 0, 0, 0, 0, 0, 0, 0, 0];
-        let payload = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&buf);
-        let err = TaskWakeupHint::decode(&payload).unwrap_err();
-        assert!(err.contains("unsupported wire version"));
-    }
-
-    #[test]
-    fn rejects_crafted_12_byte_oom_payload_without_allocating() {
-        use base64::Engine;
-        // Crafted 12-byte payload declaring a huge u32/u64 length prefix right after version byte.
-        let crafted = [2u8, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0, 0, 0];
-        let payload = base64::engine::general_purpose::STANDARD_NO_PAD.encode(crafted);
-        let err = TaskWakeupHint::decode(&payload).unwrap_err();
-        assert!(err.contains("exceeds"));
-    }
-
-    #[test]
-    fn rejects_oversized_base64_payload() {
-        let oversized = "A".repeat(MAX_WAKEUP_PAYLOAD_BYTES + 1);
-        let err = TaskWakeupHint::decode(&oversized).unwrap_err();
-        assert!(err.contains("exceeds maximum"));
-    }
-
-    #[test]
-    fn rejects_excessive_tag_count_and_trailing_bytes() {
-        let mut hint = sample();
-        hint.tags = (0..=MAX_WAKEUP_TAGS).map(|i| format!("t{i}")).collect();
-        let err = TaskWakeupHint::decode(&hint.encode()).unwrap_err();
-        assert!(err.contains("tag_count"));
-
-        use base64::Engine;
-        let mut raw = base64::engine::general_purpose::STANDARD_NO_PAD
-            .decode(sample().encode())
-            .unwrap();
-        raw.push(0x00);
-        let with_trailing = base64::engine::general_purpose::STANDARD_NO_PAD.encode(raw);
-        let err = TaskWakeupHint::decode(&with_trailing).unwrap_err();
-        assert!(err.contains("trailing"));
-    }
-}
-
 /// Error type for backend operations.
 #[derive(Debug, thiserror::Error)]
 pub enum BackendError {
@@ -932,3 +847,88 @@ impl<T: SnapshotStore + SignalStore> PersistentBackend for T {}
 
 // Re-export Future so the trait method return types resolve.
 use std::future::Future;
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod hint_tests {
+    use super::{MAX_WAKEUP_PAYLOAD_BYTES, MAX_WAKEUP_TAGS, TaskWakeupHint};
+
+    fn sample() -> TaskWakeupHint {
+        TaskWakeupHint {
+            instance_id: "wf-abc-123".to_string(),
+            task_id: [0x42; 32],
+            definition_hash: [0xab; 32],
+            tags: vec!["gpu".to_string(), "cuda-12".to_string()],
+        }
+    }
+
+    #[test]
+    fn roundtrip() {
+        let hint = sample();
+        let encoded = hint.encode();
+        let decoded = TaskWakeupHint::decode(&encoded).expect("roundtrip");
+        assert_eq!(hint, decoded);
+    }
+
+    #[test]
+    fn roundtrip_empty_tags() {
+        let mut hint = sample();
+        hint.tags.clear();
+        let decoded = TaskWakeupHint::decode(&hint.encode()).unwrap();
+        assert_eq!(hint, decoded);
+    }
+
+    #[test]
+    fn rejects_garbage_payload() {
+        assert!(TaskWakeupHint::decode("not base64!@#").is_err());
+        assert!(TaskWakeupHint::decode("").is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_version() {
+        use base64::Engine;
+        let buf = vec![99u8, 0, 0, 0, 0, 0, 0, 0, 0];
+        let payload = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&buf);
+        let err = TaskWakeupHint::decode(&payload).unwrap_err();
+        assert!(err.contains("unsupported wire version"));
+    }
+
+    #[test]
+    fn rejects_crafted_12_byte_oom_payload_without_allocating() {
+        use base64::Engine;
+        // Crafted 12-byte payload declaring a huge u32/u64 length prefix right after version byte.
+        let crafted = [2u8, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0, 0, 0];
+        let payload = base64::engine::general_purpose::STANDARD_NO_PAD.encode(crafted);
+        let err = TaskWakeupHint::decode(&payload).unwrap_err();
+        assert!(err.contains("exceeds"));
+    }
+
+    #[test]
+    fn rejects_oversized_base64_payload() {
+        let oversized = "A".repeat(MAX_WAKEUP_PAYLOAD_BYTES + 1);
+        let err = TaskWakeupHint::decode(&oversized).unwrap_err();
+        assert!(err.contains("exceeds maximum"));
+    }
+
+    #[test]
+    fn rejects_excessive_tag_count_and_trailing_bytes() {
+        let mut hint = sample();
+        hint.tags = (0..=MAX_WAKEUP_TAGS).map(|i| format!("t{i}")).collect();
+        let err = TaskWakeupHint::decode(&hint.encode()).unwrap_err();
+        assert!(err.contains("tag_count"));
+
+        use base64::Engine;
+        let mut raw = base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(sample().encode())
+            .unwrap();
+        raw.push(0x00);
+        let with_trailing = base64::engine::general_purpose::STANDARD_NO_PAD.encode(raw);
+        let err = TaskWakeupHint::decode(&with_trailing).unwrap_err();
+        assert!(err.contains("trailing"));
+    }
+}

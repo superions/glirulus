@@ -1493,7 +1493,7 @@ mod tests {
 
         // Nothing left to take after outputs are already empty.
         snapshot.strip_task_outputs();
-        assert!(snapshot.take_task_outputs().is_empty());
+        assert_eq!(snapshot.take_task_outputs(), Vec::new());
     }
 
     #[test]

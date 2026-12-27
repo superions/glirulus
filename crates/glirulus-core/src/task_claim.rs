@@ -71,6 +71,49 @@ impl TaskClaim {
     }
 }
 
+/// A [`TaskClaim`] paired with a backend-assigned monotonic fencing generation.
+///
+/// Every fresh claim acquisition or expired-claim takeover advances
+/// `generation`. Backends supporting fenced writes verify that the live claim
+/// still matches `(worker_id, task_id, generation)` so a stalled worker whose
+/// lease was stolen cannot overwrite the new claimant's state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FencedTaskClaim {
+    /// Underlying claim metadata.
+    pub claim: TaskClaim,
+    /// Monotonic fencing token assigned when this claim was acquired.
+    pub generation: i64,
+}
+
+/// Information about an available task ready for execution.
+#[derive(Debug, Clone)]
+pub struct AvailableTask {
+    /// The workflow instance ID.
+    pub instance_id: Arc<str>,
+    /// The task ID.
+    pub task_id: crate::TaskId,
+    /// The input data for the task (serialized).
+    pub input: bytes::Bytes,
+    /// The workflow definition hash.
+    pub workflow_definition_hash: crate::DefinitionHash,
+    /// W3C `traceparent` header for distributed trace context propagation.
+    pub trace_parent: Option<String>,
+    /// Workflow state at dispatch time. Backends decode this from the
+    /// history JOIN they already issue for the dispatch SELECT, so
+    /// passing it through lets the worker skip a separate `load_snapshot`
+    /// round-trip. Safe to use post-claim: nothing mutates the snapshot
+    /// blob between dispatch and execution other than the worker
+    /// itself, and signals (which don't touch the blob) are re-checked
+    /// in the post-claim guard.
+    ///
+    /// Wrapped in `Arc` so the dispatch loop can move the owned
+    /// snapshot in once, and so workers that lose the claim race drop
+    /// their copy cheaply (refcount decrement). Only the worker that
+    /// actually executes the task pays a deep `clone()` — and only
+    /// when it needs a mutable working copy.
+    pub snapshot: Arc<crate::snapshot::WorkflowSnapshot>,
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -142,47 +185,4 @@ mod tests {
         let c = TaskClaim::new("i", crate::TaskId::from("t"), "w".into(), None);
         assert!(c.expires_at.is_none());
     }
-}
-
-/// A [`TaskClaim`] paired with a backend-assigned monotonic fencing generation.
-///
-/// Every fresh claim acquisition or expired-claim takeover advances
-/// `generation`. Backends supporting fenced writes verify that the live claim
-/// still matches `(worker_id, task_id, generation)` so a stalled worker whose
-/// lease was stolen cannot overwrite the new claimant's state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FencedTaskClaim {
-    /// Underlying claim metadata.
-    pub claim: TaskClaim,
-    /// Monotonic fencing token assigned when this claim was acquired.
-    pub generation: i64,
-}
-
-/// Information about an available task ready for execution.
-#[derive(Debug, Clone)]
-pub struct AvailableTask {
-    /// The workflow instance ID.
-    pub instance_id: Arc<str>,
-    /// The task ID.
-    pub task_id: crate::TaskId,
-    /// The input data for the task (serialized).
-    pub input: bytes::Bytes,
-    /// The workflow definition hash.
-    pub workflow_definition_hash: crate::DefinitionHash,
-    /// W3C `traceparent` header for distributed trace context propagation.
-    pub trace_parent: Option<String>,
-    /// Workflow state at dispatch time. Backends decode this from the
-    /// history JOIN they already issue for the dispatch SELECT, so
-    /// passing it through lets the worker skip a separate `load_snapshot`
-    /// round-trip. Safe to use post-claim: nothing mutates the snapshot
-    /// blob between dispatch and execution other than the worker
-    /// itself, and signals (which don't touch the blob) are re-checked
-    /// in the post-claim guard.
-    ///
-    /// Wrapped in `Arc` so the dispatch loop can move the owned
-    /// snapshot in once, and so workers that lose the claim race drop
-    /// their copy cheaply (refcount decrement). Only the worker that
-    /// actually executes the task pays a deep `clone()` — and only
-    /// when it needs a mutable working copy.
-    pub snapshot: Arc<crate::snapshot::WorkflowSnapshot>,
 }

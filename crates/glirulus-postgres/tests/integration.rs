@@ -1977,7 +1977,7 @@ async fn glir04_unpause_preserves_outputs_and_restores_columns() {
     .await
     .unwrap();
     assert!(paused_tid.is_none());
-    assert!(paused_tags.is_empty());
+    assert_eq!(paused_tags, Vec::<String>::new());
 
     // Unpause must preserve completed task output in the returned snapshot AND restore priority/tags.
     let unpaused = backend.unpause("wf-unpause").await.unwrap();
