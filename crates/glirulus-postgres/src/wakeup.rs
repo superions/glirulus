@@ -9,14 +9,16 @@
 //! task with a one-row eligibility check, skipping the full
 //! `find_available_tasks` scan.
 //!
-//! The consumer is one long-lived tokio task spawned in `init`. It runs
-//! `LISTEN sayiir_task_ready` over a `PgListener` (sqlx auto-reconnects
-//! internally; the outer loop here handles the case where reconnect
-//! eventually gives up) and `try_send`s each parsed hint into a `flume`
-//! mpmc channel.
+//! The consumer is spawned **lazily** on the first [`LazyWakeupListener::wait`]
+//! or explicit [`LazyWakeupListener::enable`] call so client-only / CLI callers
+//! hold zero idle `LISTEN` connections. It runs `LISTEN sayiir_task_ready` over
+//! a `PgListener` and coalesces duplicate `(instance_id, task_id)` hints before
+//! enqueuing them into a bounded `flume` mpmc channel.
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
@@ -26,14 +28,11 @@ use sqlx::postgres::PgListener;
 use tokio_util::sync::CancellationToken;
 
 /// Process-global counter of wakeup hints dropped because the in-memory
-/// mpmc channel was full. Surfaced to the runtime via
-/// [`wakeup_drops_total`] so the benchmark harness can include "fell back
-/// to poll" rate in its report without taking a metrics-crate dep.
+/// mpmc channel was full or the payload exceeded PostgreSQL's 8000-byte cap.
 static WAKEUP_DROPS: AtomicU64 = AtomicU64::new(0);
 
-/// Snapshot of the wakeup-drop counter. Monotonic; a benchmark records
-/// the value at scenario start and again at scenario end and reports
-/// the delta.
+/// Snapshot of the wakeup-drop counter. Monotonic; callers can record the value
+/// at scenario start and end to compute the delta.
 #[must_use]
 pub fn wakeup_drops_total() -> u64 {
     WAKEUP_DROPS.load(Ordering::Relaxed)
@@ -43,34 +42,31 @@ pub fn wakeup_drops_total() -> u64 {
 /// share this single source of truth.
 pub(crate) const TASK_READY_CHANNEL: &str = "sayiir_task_ready";
 
-/// When full, the listener drops the incoming wake messages (fallback to poll).
-/// Local-only tuning above main's 1024 to absorb submission bursts on this
-/// hardware (PG NOTIFY payload cap is 8 KB → worst-case buffer ~128 MB).
-const WAKEUP_CHANNEL_CAPACITY: usize = 16384;
+/// Default bounded capacity of the in-memory wakeup channel.
+///
+/// Sized conservatively at `1024` entries (~8 MiB worst-case if every hint hits
+/// PostgreSQL's 8 KB NOTIFY cap) with `(instance_id, task_id)` coalescing.
+/// Callers can override this before the listener starts via
+/// [`crate::PostgresBackend::with_wakeup_channel_capacity`].
+pub const DEFAULT_WAKEUP_CHANNEL_CAPACITY: usize = 1024;
 
-/// First reconnect delay after a listener failure. The exponential policy
-/// grows from here so a flapping PG doesn't get hammered, and the jitter
-/// spreads reconnect attempts across a fleet to avoid a thundering herd
-/// when (e.g.) PG restarts and every backend wakes up at the same instant.
+/// First reconnect delay after a listener failure.
 const RECONNECT_MIN_DELAY: Duration = Duration::from_secs(5);
 
-/// Ceiling on the reconnect delay — even after many failures the listener
-/// retries at least this often, so a recovered PG is picked up promptly.
+/// Ceiling on the reconnect delay.
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(60);
+
+/// PostgreSQL `pg_notify` hard payload limit in bytes (strictly `< 8000`).
+const MAX_PG_NOTIFY_PAYLOAD_BYTES: usize = 8000;
+
+/// Coalescing key for pending wakeup hints: `(instance_id, task_id)`.
+type WakeupKey = (String, [u8; 32]);
 
 /// Build the wakeup-hint payload for a snapshot, if it warrants a wake.
 /// Only `InProgress AtTask` qualifies — `find_hinted_task` targets a
 /// concrete task, and every other in-progress position relies on the
 /// timer-tick fallback poll. Returns the base64-encoded hint bytes
 /// ready for `pg_notify($channel, $payload)`.
-///
-/// Pipelined save paths bind the payload into the same statement that
-/// writes the snapshot and gate `pg_notify` on `payload IS NOT NULL`,
-/// so NOTIFY is deferred to the transaction's commit (a rollback
-/// correctly drops the wake) without a separate round-trip.
-/// PostgreSQL `pg_notify` hard payload limit in bytes (strictly `< 8000`).
-const MAX_PG_NOTIFY_PAYLOAD_BYTES: usize = 8000;
-
 pub(crate) fn build_task_ready_payload(
     snapshot: &glirulus_core::snapshot::WorkflowSnapshot,
 ) -> Option<String> {
@@ -94,30 +90,84 @@ pub(crate) fn build_task_ready_payload(
     Some(encoded)
 }
 
+/// Lazy wrapper around [`WakeupListener`] so client-only callers open zero
+/// `LISTEN` connections until [`Self::wait`] or [`Self::enable`] is called.
+pub(crate) struct LazyWakeupListener {
+    pool: PgPool,
+    capacity: AtomicUsize,
+    listener: OnceLock<Arc<WakeupListener>>,
+}
+
+impl LazyWakeupListener {
+    pub(crate) fn new(pool: PgPool) -> Self {
+        Self {
+            pool,
+            capacity: AtomicUsize::new(DEFAULT_WAKEUP_CHANNEL_CAPACITY),
+            listener: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn set_capacity(&self, capacity: usize) {
+        self.capacity.store(capacity.max(1), Ordering::Relaxed);
+    }
+
+    pub(crate) fn enable(&self) {
+        let _ = self.get_or_spawn();
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.listener.get().is_some()
+    }
+
+    fn get_or_spawn(&self) -> &Arc<WakeupListener> {
+        self.listener.get_or_init(|| {
+            let cap = self.capacity.load(Ordering::Relaxed).max(1);
+            WakeupListener::spawn(self.pool.clone(), cap)
+        })
+    }
+
+    pub(crate) async fn wait(&self, timeout: Duration) -> Option<TaskWakeupHint> {
+        self.get_or_spawn().wait(timeout).await
+    }
+}
+
 pub(crate) struct WakeupListener {
     rx: flume::Receiver<TaskWakeupHint>,
+    queued_keys: Arc<Mutex<HashSet<WakeupKey>>>,
     shutdown: CancellationToken,
 }
 
 impl WakeupListener {
     /// Spawn the listener task and return a shared handle. Must be called
     /// from a tokio runtime.
-    pub(crate) fn spawn(pool: PgPool) -> std::sync::Arc<Self> {
-        let (tx, rx) = flume::bounded(WAKEUP_CHANNEL_CAPACITY);
+    pub(crate) fn spawn(pool: PgPool, capacity: usize) -> Arc<Self> {
+        let (tx, rx) = flume::bounded(capacity.max(1));
+        let queued_keys = Arc::new(Mutex::new(HashSet::new()));
         let shutdown = CancellationToken::new();
-        tokio::spawn(run_listener(pool, tx, shutdown.clone()));
-        std::sync::Arc::new(Self { rx, shutdown })
+        tokio::spawn(run_listener(
+            pool,
+            tx,
+            Arc::clone(&queued_keys),
+            shutdown.clone(),
+        ));
+        Arc::new(Self {
+            rx,
+            queued_keys,
+            shutdown,
+        })
     }
 
     /// Wait for the next wakeup or until `timeout` elapses.
-    ///
-    /// `Some(hint)` on delivery; `None` on timeout or after the listener
-    /// task exited (e.g. process shutdown). `flume::Receiver::recv_async`
-    /// takes `&self`, so multiple `wait` callers share this single
-    /// receiver without any mutex — fan-in is mpmc.
-    pub(crate) async fn wait(&self, timeout: std::time::Duration) -> Option<TaskWakeupHint> {
+    pub(crate) async fn wait(&self, timeout: Duration) -> Option<TaskWakeupHint> {
         match tokio::time::timeout(timeout, self.rx.recv_async()).await {
-            Ok(Ok(hint)) => Some(hint),
+            Ok(Ok(hint)) => {
+                let key = (hint.instance_id.clone(), hint.task_id);
+                self.queued_keys
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+                Some(hint)
+            }
             Ok(Err(flume::RecvError::Disconnected)) | Err(_) => None,
         }
     }
@@ -129,9 +179,51 @@ impl Drop for WakeupListener {
     }
 }
 
+/// Coalesce duplicate `(instance_id, task_id)` hints and push into the bounded channel.
+///
+/// Returns `true` if enqueued, `false` if coalesced, full, or disconnected.
+fn enqueue_hint_coalesced(
+    tx: &flume::Sender<TaskWakeupHint>,
+    queued_keys: &Mutex<HashSet<WakeupKey>>,
+    hint: TaskWakeupHint,
+) -> bool {
+    let key = (hint.instance_id.clone(), hint.task_id);
+    let inserted = queued_keys
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key.clone());
+    if !inserted {
+        tracing::trace!(
+            instance_id = %key.0,
+            "coalescing duplicate wakeup hint already queued",
+        );
+        return false;
+    }
+    match tx.try_send(hint) {
+        Ok(()) => true,
+        Err(flume::TrySendError::Disconnected(_)) => {
+            queued_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+            false
+        }
+        Err(flume::TrySendError::Full(_)) => {
+            queued_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+            WAKEUP_DROPS.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!("wakeup channel full, dropping hint; worker falls back to poll",);
+            false
+        }
+    }
+}
+
 async fn run_listener(
     pool: PgPool,
     tx: flume::Sender<TaskWakeupHint>,
+    queued_keys: Arc<Mutex<HashSet<WakeupKey>>>,
     shutdown: CancellationToken,
 ) {
     loop {
@@ -139,7 +231,7 @@ async fn run_listener(
             ControlFlow::Break(()) => break,
             ControlFlow::Continue(l) => l,
         };
-        match recv_until_error(listener, &tx, &shutdown).await {
+        match recv_until_error(listener, &tx, &queued_keys, &shutdown).await {
             ControlFlow::Break(()) => break,
             ControlFlow::Continue(()) => {}
         }
@@ -147,12 +239,6 @@ async fn run_listener(
     tracing::debug!("wakeup listener: exiting");
 }
 
-/// Open a `PgListener` and subscribe to [`TASK_READY_CHANNEL`].
-///
-/// `Break(())` on shutdown / `PoolClosed`; `Continue(listener)` with a
-/// live subscription. The `backon` iterator is local to each call so
-/// exponential growth resets across reconnect cycles — a recovered PG
-/// isn't penalized for an earlier outage.
 async fn connect_and_listen(
     pool: &PgPool,
     shutdown: &CancellationToken,
@@ -200,38 +286,19 @@ async fn connect_and_listen(
     }
 }
 
-/// Drain `recv()` into the mpmc wakeup queue until cancellation or
-/// non-recoverable error. sqlx auto-reconnects internally on transient
-/// socket failures and replays the LISTEN; `Err` here means recovery is
-/// exhausted. `Break` = exit; `Continue` = caller should reconnect.
-///
-/// Malformed payloads (base64 decode failure, binary decode failure)
-/// are logged at WARN and skipped — a producer with a mismatched wire
-/// format shouldn't crash the listener.
 async fn recv_until_error(
     mut listener: PgListener,
     tx: &flume::Sender<TaskWakeupHint>,
+    queued_keys: &Mutex<HashSet<WakeupKey>>,
     shutdown: &CancellationToken,
 ) -> ControlFlow<(), ()> {
     loop {
         match shutdown.run_until_cancelled(listener.recv()).await {
             None | Some(Err(sqlx::Error::PoolClosed)) => return ControlFlow::Break(()),
             Some(Ok(notification)) => match TaskWakeupHint::decode(notification.payload()) {
-                Ok(hint) => match tx.try_send(hint) {
-                    // `Disconnected` only happens if every Receiver was
-                    // dropped — i.e. every PostgresBackend clone is
-                    // gone. At that point the shutdown CancellationToken
-                    // has also fired, so the outer loop will exit on
-                    // the next `run_until_cancelled` poll. Drop the
-                    // hint silently in either case.
-                    Ok(()) | Err(flume::TrySendError::Disconnected(_)) => {}
-                    Err(flume::TrySendError::Full(_)) => {
-                        WAKEUP_DROPS.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(
-                            "wakeup channel full, dropping hint; worker falls back to poll",
-                        );
-                    }
-                },
+                Ok(hint) => {
+                    let _ = enqueue_hint_coalesced(tx, queued_keys, hint);
+                }
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
@@ -248,8 +315,6 @@ async fn recv_until_error(
     }
 }
 
-/// Sleep the next delay from `backoff`, or bail with `Break` on shutdown.
-/// Returns `ControlFlow` so callers can `?`-propagate the break.
 async fn sleep_or_break<B: Iterator<Item = Duration>>(
     shutdown: &CancellationToken,
     backoff: &mut B,
@@ -276,7 +341,6 @@ mod tests {
         snap.update_position(ExecutionPosition::AtTask {
             task_id: "t1".into(),
         });
-        // 64 tags * 120 bytes > 8000 bytes after base64 encoding
         snap.task_tags = (0..64)
             .map(|i| format!("tag-{i:02}-{}", "x".repeat(110)))
             .collect();
@@ -285,5 +349,36 @@ mod tests {
         let payload = build_task_ready_payload(&snap);
         assert!(payload.is_none());
         assert!(wakeup_drops_total() > before);
+    }
+
+    #[test]
+    fn coalesces_duplicate_instance_task_hints_and_re_admits_after_dequeue() {
+        let (tx, rx) = flume::bounded(2);
+        let keys = Mutex::new(HashSet::new());
+        let h1 = TaskWakeupHint {
+            instance_id: "wf-1".into(),
+            task_id: [1; 32],
+            definition_hash: [2; 32],
+            tags: vec![],
+        };
+        let h2 = TaskWakeupHint {
+            instance_id: "wf-1".into(),
+            task_id: [3; 32],
+            definition_hash: [2; 32],
+            tags: vec![],
+        };
+        assert!(enqueue_hint_coalesced(&tx, &keys, h1.clone()));
+        // Duplicate of h1 coalesced — does not consume second channel slot
+        assert!(!enqueue_hint_coalesced(&tx, &keys, h1.clone()));
+        assert!(enqueue_hint_coalesced(&tx, &keys, h2));
+        assert_eq!(rx.len(), 2);
+
+        // Simulate dequeue + key removal
+        let popped = rx.recv().unwrap();
+        keys.lock()
+            .unwrap()
+            .remove(&(popped.instance_id, popped.task_id));
+        // Now h1 can be admitted again
+        assert!(enqueue_hint_coalesced(&tx, &keys, h1));
     }
 }

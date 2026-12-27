@@ -87,9 +87,10 @@ mod task_claim_store;
 mod task_result_store;
 mod wakeup;
 
-pub use backend::{PoolOptions, PostgresBackend};
+pub use backend::{PoolOptions, PostgresBackend, verify_pool_schema};
+pub use glirulus_persistence::{WorkflowFilter, WorkflowPage, WorkflowSummary};
 pub use signal_store::{WaitArbitrator, WaitFuture, WaitResolution};
-pub use wakeup::wakeup_drops_total;
+pub use wakeup::{DEFAULT_WAKEUP_CHANNEL_CAPACITY, wakeup_drops_total};
 
 /// Per-instance child tables — i.e. everything that holds rows keyed by
 /// `instance_id` other than `sayiir_workflow_snapshots` itself. Source

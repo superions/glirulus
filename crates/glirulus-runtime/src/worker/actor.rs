@@ -1,4 +1,4 @@
-//! Worker actor polling, admission and lifecycle.
+//! Worker actor polling, admission, bounded concurrency, and lifecycle.
 
 use super::{
     ExternalTaskExecutor, LiveWorkflowIndex, PooledWorker, WorkerCommand, WorkerHandle,
@@ -9,14 +9,12 @@ use glirulus_core::snapshot::{SignalKind, SignalRequest};
 use glirulus_persistence::{PersistentBackend, TaskClaimStore, TaskWakeupHint};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::JoinSet;
 use tokio::time;
 
 /// Fallback poll-tick interval, phase-shifted per worker so a fleet spawned
-/// together doesn't fire the `find_available_tasks` scan in lockstep (a
-/// synchronized DB herd). Offset is `hash(worker_id) % poll_interval`. Keeps
-/// the default `Burst` missed-tick behavior: a worker that falls behind catches
-/// up immediately, which is what drives saturated back-to-back pickup.
+/// together doesn't fire the `find_available_tasks` scan in lockstep.
 fn staggered_poll_interval(worker_id: &str, poll_interval: Duration) -> time::Interval {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -33,15 +31,30 @@ const POLL_ERROR_MIN_BACKOFF: Duration = Duration::from_millis(100);
 /// Ceiling on backoff after repeated backend poll or wakeup errors.
 const POLL_ERROR_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Sleep for `delay` or return `true` immediately if a shutdown command arrives.
+/// Shutdown mode requested by [`WorkerCommand`].
+enum ShutdownMode {
+    /// Wait indefinitely for in-flight tasks (outer `shutdown_with_timeout` bounds if desired).
+    Unbounded,
+    /// Drain in-flight tasks up to `Duration`, then abort and release any remaining claims.
+    Graceful(Duration),
+}
+
+fn shutdown_mode_from_cmd(cmd: Option<WorkerCommand>) -> ShutdownMode {
+    match cmd {
+        Some(WorkerCommand::GracefulDrain(timeout)) => ShutdownMode::Graceful(timeout),
+        Some(WorkerCommand::Shutdown) | None => ShutdownMode::Unbounded,
+    }
+}
+
+/// Sleep for `delay` or return `Some(ShutdownMode)` immediately if shutdown arrives.
 async fn sleep_backoff_or_shutdown(
     delay: Duration,
     cmd_rx: &mut mpsc::Receiver<WorkerCommand>,
-) -> bool {
+) -> Option<ShutdownMode> {
     tokio::select! {
         biased;
-        cmd = cmd_rx.recv() => matches!(cmd, Some(WorkerCommand::Shutdown) | None),
-        () = time::sleep(delay) => false,
+        cmd = cmd_rx.recv() => Some(shutdown_mode_from_cmd(cmd)),
+        () = time::sleep(delay) => None,
     }
 }
 
@@ -52,6 +65,32 @@ fn next_poll_backoff(current: &mut Option<Duration>) -> Duration {
     };
     *current = Some(delay);
     delay
+}
+
+/// Acquire a concurrency permit while remaining responsive to shutdown commands
+/// and reaping completed tasks from `in_flight`.
+async fn acquire_permit_or_shutdown(
+    semaphore: &Arc<Semaphore>,
+    in_flight: &mut JoinSet<()>,
+    cmd_rx: &mut mpsc::Receiver<WorkerCommand>,
+) -> Result<OwnedSemaphorePermit, ShutdownMode> {
+    loop {
+        while in_flight.try_join_next().is_some() {}
+        if let Ok(permit) = Arc::clone(semaphore).try_acquire_owned() {
+            return Ok(permit);
+        }
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => return Err(shutdown_mode_from_cmd(cmd)),
+            res = Arc::clone(semaphore).acquire_owned() => {
+                match res {
+                    Ok(permit) => return Ok(permit),
+                    Err(_) => return Err(ShutdownMode::Unbounded),
+                }
+            }
+            _ = in_flight.join_next(), if !in_flight.is_empty() => {}
+        }
+    }
 }
 
 impl<B> Clone for WorkerHandle<B> {
@@ -73,7 +112,8 @@ impl<B> WorkerHandle<B> {
         })
     }
 
-    /// Bound shutdown and reap the aborted task before returning on expiry.
+    /// Bound shutdown and reap the aborted actor task before returning on expiry.
+    ///
     /// # Errors
     ///
     /// Returns an error if the worker task panicked, returned an error, or exceeded `deadline`.
@@ -97,9 +137,32 @@ impl<B> WorkerHandle<B> {
         }
     }
 
+    /// Gracefully drain the worker: stop claiming new tasks immediately, wait for
+    /// all in-flight tasks to finish cleanly up to `drain_timeout`, and only abort
+    /// (releasing remaining task claims cleanly) if `drain_timeout` expires.
+    ///
+    /// Distinct from [`Self::shutdown_with_timeout`], which hard-aborts the actor
+    /// task on expiry without giving the actor a chance to release remaining claims.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the worker panicked, returned an error, or in-flight
+    /// tasks did not finish within `drain_timeout`.
+    pub async fn shutdown_graceful(
+        &self,
+        drain_timeout: Duration,
+    ) -> Result<(), crate::error::RuntimeError> {
+        let _ = self
+            .inner
+            .shutdown_tx
+            .send(WorkerCommand::GracefulDrain(drain_timeout))
+            .await;
+        self.join().await
+    }
+
     /// Request a graceful shutdown of the worker.
     ///
-    /// The worker will finish its current task (if any) and then exit.
+    /// The worker will finish its in-flight task(s) and then exit.
     /// This is a non-async, fire-and-forget operation — errors are ignored
     /// (the actor may have already stopped).
     pub fn shutdown(&self) {
@@ -132,16 +195,60 @@ impl<B> PooledWorker<B>
 where
     B: PersistentBackend + TaskClaimStore + 'static,
 {
+    pub(super) fn notify_poll_error(&self, error: &str) {
+        if let Some(observer) = &self.observer {
+            observer.on_poll_error(&self.worker_id, error);
+        }
+    }
+
+    /// Drain in-flight spawned task handles according to `mode`, releasing any
+    /// claims held by tasks that had to be aborted after `drain_timeout`.
+    async fn finish_shutdown(
+        &self,
+        in_flight: &mut JoinSet<()>,
+        mode: ShutdownMode,
+    ) -> Result<(), crate::error::RuntimeError> {
+        match mode {
+            ShutdownMode::Unbounded => {
+                while in_flight.join_next().await.is_some() {}
+                Ok(())
+            }
+            ShutdownMode::Graceful(drain_timeout) => {
+                let drained = time::timeout(drain_timeout, async {
+                    while in_flight.join_next().await.is_some() {}
+                })
+                .await;
+                if drained.is_ok() {
+                    return Ok(());
+                }
+                tracing::warn!(
+                    worker_id = %self.worker_id,
+                    remaining = in_flight.len(),
+                    "worker graceful drain timeout exceeded; aborting remaining tasks and releasing claims",
+                );
+                in_flight.abort_all();
+                while in_flight.join_next().await.is_some() {}
+                let orphaned: Vec<(String, glirulus_core::TaskId)> = self
+                    .active_claims
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drain()
+                    .collect();
+                for (instance_id, task_id) in orphaned {
+                    let _ = self
+                        .backend
+                        .release_task_claim(&instance_id, &task_id, &self.worker_id)
+                        .await;
+                }
+                Err(glirulus_persistence::BackendError::Backend(
+                    "worker graceful drain timeout exceeded".into(),
+                )
+                .into())
+            }
+        }
+    }
+
     /// Request cancellation of a workflow.
-    ///
-    /// This requests cancellation of the specified workflow instance.
-    /// Running tasks will complete, but no new tasks will be started.
-    ///
-    /// # Parameters
-    ///
-    /// - `instance_id`: The workflow instance ID to cancel
-    /// - `reason`: Optional reason for the cancellation
-    /// - `cancelled_by`: Optional identifier of who requested the cancellation
     ///
     /// # Errors
     ///
@@ -165,15 +272,6 @@ where
 
     /// Request pausing of a workflow.
     ///
-    /// This requests pausing of the specified workflow instance.
-    /// Running tasks will complete, but no new tasks will be started.
-    ///
-    /// # Parameters
-    ///
-    /// - `instance_id`: The workflow instance ID to pause
-    /// - `reason`: Optional reason for the pause
-    /// - `paused_by`: Optional identifier of who requested the pause
-    ///
     /// # Errors
     ///
     /// Returns an error if the workflow cannot be paused (not found or in terminal/paused state).
@@ -195,21 +293,6 @@ where
     }
 
     /// Spawn the worker as a background task and return a handle.
-    ///
-    /// Consumes `self`, creates an internal command channel, and spawns the
-    /// actor loop on the Tokio runtime. Returns a cloneable [`WorkerHandle`]
-    /// for lifecycle control — call [`WorkerHandle::shutdown`] to request
-    /// graceful shutdown and [`WorkerHandle::join`] to await completion.
-    ///
-    /// The worker runs until:
-    /// - [`WorkerHandle::shutdown`] is called, or
-    /// - All clones of the handle are dropped, or
-    /// - A fatal backend error occurs.
-    ///
-    /// # Parameters
-    ///
-    /// - `poll_interval`: How often to poll for new tasks
-    /// - `workflows`: Map of workflow definition hash to workflow
     #[must_use]
     pub fn spawn<C, Input, M>(
         self,
@@ -225,10 +308,12 @@ where
             + sealed::EncodeValue<Input>
             + 'static,
     {
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(4);
         let backend = Arc::clone(&self.backend);
-        let join_handle =
-            tokio::spawn(async move { self.run_actor_loop(poll_interval, workflows, rx).await });
+        let worker = Arc::new(self);
+        let join_handle = tokio::spawn(async move {
+            Self::run_actor_loop(worker, poll_interval, workflows, rx).await
+        });
         WorkerHandle {
             inner: Arc::new(WorkerHandleInner {
                 backend,
@@ -239,17 +324,6 @@ where
     }
 
     /// Spawn the worker with an external executor and return a handle.
-    ///
-    /// Like [`spawn`](Self::spawn) but instead of executing tasks via typed
-    /// `Workflow` closures, delegates all task execution to the provided
-    /// `executor`. This is used by language bindings (Python, Node.js) where
-    /// task functions live in the host language.
-    ///
-    /// # Parameters
-    ///
-    /// - `poll_interval`: How often to poll for new tasks
-    /// - `workflows`: Workflow definitions (hash + continuation tree)
-    /// - `executor`: Closure that executes a task by ID given input bytes
     #[must_use]
     pub fn spawn_with_executor(
         self,
@@ -267,11 +341,11 @@ where
         workflows: LiveWorkflowIndex,
         executor: ExternalTaskExecutor,
     ) -> WorkerHandle<B> {
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(4);
         let backend = Arc::clone(&self.backend);
+        let worker = Arc::new(self);
         let join_handle = tokio::spawn(async move {
-            self.run_external_actor_loop(poll_interval, workflows, executor, rx)
-                .await
+            Self::run_external_actor_loop(worker, poll_interval, workflows, executor, rx).await
         });
         WorkerHandle {
             inner: Arc::new(WorkerHandleInner {
@@ -285,53 +359,69 @@ where
     /// Actor loop for external executor mode.
     #[allow(clippy::too_many_lines)]
     async fn run_external_actor_loop(
-        &self,
+        worker: Arc<Self>,
         poll_interval: Duration,
         workflows: LiveWorkflowIndex,
         executor: ExternalTaskExecutor,
         mut cmd_rx: mpsc::Receiver<WorkerCommand>,
     ) -> Result<(), crate::error::RuntimeError> {
-        let mut interval = staggered_poll_interval(&self.worker_id, poll_interval);
+        let mut interval = staggered_poll_interval(&worker.worker_id, poll_interval);
         let mut error_backoff: Option<Duration> = None;
+        let semaphore = Arc::new(Semaphore::new(worker.max_concurrent_tasks.get()));
+        let mut in_flight: JoinSet<()> = JoinSet::new();
 
         loop {
+            // Ensure at least one concurrency slot is free before polling.
+            let first_permit =
+                match acquire_permit_or_shutdown(&semaphore, &mut in_flight, &mut cmd_rx).await {
+                    Ok(permit) => permit,
+                    Err(mode) => {
+                        tracing::info!(worker_id = %worker.worker_id, "Worker shutting down");
+                        return worker.finish_shutdown(&mut in_flight, mode).await;
+                    }
+                };
+
             let hint = tokio::select! {
                 biased;
 
                 cmd = cmd_rx.recv() => {
-                    match cmd {
-                        Some(WorkerCommand::Shutdown) | None => {
-                            tracing::info!(worker_id = %self.worker_id, "Worker shutting down");
-                            return Ok(());
-                        }
-                    }
+                    drop(first_permit);
+                    let mode = shutdown_mode_from_cmd(cmd);
+                    tracing::info!(worker_id = %worker.worker_id, "Worker shutting down");
+                    return worker.finish_shutdown(&mut in_flight, mode).await;
+                }
+                _ = in_flight.join_next(), if !in_flight.is_empty() => {
+                    drop(first_permit);
+                    continue;
                 }
                 _ = interval.tick() => {
-                    tracing::trace!(worker_id = %self.worker_id, "fallback poll tick");
+                    tracing::trace!(worker_id = %worker.worker_id, "fallback poll tick");
                     None
                 }
-                hint = self.backend.wait_for_wakeup(poll_interval) => {
+                hint = worker.backend.wait_for_wakeup(poll_interval) => {
                     match hint {
                         Ok(hint) => {
                             error_backoff = None;
                             tracing::debug!(
-                                worker_id = %self.worker_id,
+                                worker_id = %worker.worker_id,
                                 has_hint = hint.is_some(),
                                 "wakeup notification",
                             );
                             hint
                         }
                         Err(e) => {
+                            drop(first_permit);
+                            worker.notify_poll_error(&e.to_string());
                             let delay = next_poll_backoff(&mut error_backoff);
                             tracing::warn!(
-                                worker_id = %self.worker_id,
+                                worker_id = %worker.worker_id,
                                 error = %e,
                                 backoff_ms = delay.as_millis(),
                                 "wait_for_wakeup failed; backing off",
                             );
-                            if sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
-                                tracing::info!(worker_id = %self.worker_id, "Worker shutting down during backoff");
-                                return Ok(());
+                            if let Some(mode) = sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
+                                tracing::info!(worker_id = %worker.worker_id, "Worker shutting down during backoff");
+                                return worker.finish_shutdown(&mut in_flight, mode).await;
                             }
                             continue;
                         }
@@ -340,10 +430,11 @@ where
             };
 
             if let Some(h) = hint.as_ref()
-                && !self.can_handle_hint(h, &workflows)
+                && !worker.can_handle_hint(h, &workflows)
             {
+                drop(first_permit);
                 tracing::trace!(
-                    worker_id = %self.worker_id,
+                    worker_id = %worker.worker_id,
                     instance_id = %h.instance_id,
                     "skipping wakeup, hint not handleable here",
                 );
@@ -351,38 +442,84 @@ where
             }
 
             if let Some(h) = hint.as_ref() {
-                match self.try_hinted_execute(h, &workflows, &executor).await {
-                    Ok(true) => {
+                match worker.backend.find_hinted_task(h).await {
+                    Ok(Some(task)) => {
                         error_backoff = None;
-                        continue;
+                        if let Some(ext_wf) = workflows.get(&task.workflow_definition_hash) {
+                            let w = Arc::clone(&worker);
+                            let exec = Arc::clone(&executor);
+                            in_flight.spawn(async move {
+                                let _permit = first_permit;
+                                match w
+                                    .execute_external_task(
+                                        &ext_wf,
+                                        &task.workflow_definition_hash,
+                                        &exec,
+                                        &task,
+                                    )
+                                    .await
+                                {
+                                    Err(ref e) if e.is_timeout() => {
+                                        tracing::warn!(
+                                            worker_id = %w.worker_id,
+                                            instance_id = %task.instance_id,
+                                            error = %e,
+                                            "Hinted task timed out — workflow settled, worker continuing"
+                                        );
+                                    }
+                                    Ok(_) => {
+                                        tracing::info!(worker_id = %w.worker_id, "completed hinted task");
+                                    }
+                                    Err(e) => {
+                                        tracing::error!(
+                                            worker_id = %w.worker_id,
+                                            instance_id = %task.instance_id,
+                                            error = %e,
+                                            "hinted task execution failed"
+                                        );
+                                    }
+                                }
+                            });
+                            continue;
+                        }
                     }
-                    Ok(false) => {
+                    Ok(None) => {
                         error_backoff = None;
                     }
                     Err(e) => {
+                        drop(first_permit);
+                        worker.notify_poll_error(&e.to_string());
                         let delay = next_poll_backoff(&mut error_backoff);
                         tracing::warn!(
-                            worker_id = %self.worker_id,
+                            worker_id = %worker.worker_id,
                             error = %e,
                             backoff_ms = delay.as_millis(),
                             "hinted task lookup failed; backing off",
                         );
-                        if sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
-                            return Ok(());
+                        if let Some(mode) = sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
+                            return worker.finish_shutdown(&mut in_flight, mode).await;
                         }
                         continue;
                     }
                 }
             }
 
-            let available_tasks = match self
+            // Cap batch fetch to available concurrency slots (+ the held first_permit).
+            let free_slots = semaphore.available_permits().saturating_add(1);
+            let fetch_limit = worker.batch_size.get().max(free_slots).min(
+                worker
+                    .batch_size
+                    .get()
+                    .max(worker.max_concurrent_tasks.get()),
+            );
+            let available_tasks = match worker
                 .backend
                 .find_available_tasks(
-                    &self.worker_id,
-                    self.batch_size.get(),
-                    chrono::Duration::from_std(self.aging_interval)
+                    &worker.worker_id,
+                    fetch_limit,
+                    chrono::Duration::from_std(worker.aging_interval)
                         .unwrap_or(chrono::Duration::MAX),
-                    &self.tags,
+                    &worker.tags,
                 )
                 .await
             {
@@ -391,61 +528,96 @@ where
                     tasks
                 }
                 Err(e) => {
+                    drop(first_permit);
+                    worker.notify_poll_error(&e.to_string());
                     let delay = next_poll_backoff(&mut error_backoff);
                     tracing::warn!(
-                        worker_id = %self.worker_id,
+                        worker_id = %worker.worker_id,
                         error = %e,
                         backoff_ms = delay.as_millis(),
                         "find_available_tasks failed; backing off",
                     );
-                    if sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
-                        tracing::info!(worker_id = %self.worker_id, "Worker shutting down during backoff");
-                        return Ok(());
+                    if let Some(mode) = sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
+                        tracing::info!(worker_id = %worker.worker_id, "Worker shutting down during backoff");
+                        return worker.finish_shutdown(&mut in_flight, mode).await;
                     }
                     continue;
                 }
             };
 
+            let mut held_permit = Some(first_permit);
             for task in available_tasks {
-                if let Ok(WorkerCommand::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) =
-                    cmd_rx.try_recv()
-                {
-                    tracing::info!(worker_id = %self.worker_id, "Worker shutting down mid-batch");
-                    return Ok(());
+                match cmd_rx.try_recv() {
+                    Ok(cmd) => {
+                        drop(held_permit);
+                        tracing::info!(worker_id = %worker.worker_id, "Worker shutting down mid-batch");
+                        return worker
+                            .finish_shutdown(&mut in_flight, shutdown_mode_from_cmd(Some(cmd)))
+                            .await;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        drop(held_permit);
+                        tracing::info!(worker_id = %worker.worker_id, "Worker shutting down mid-batch");
+                        return worker
+                            .finish_shutdown(&mut in_flight, ShutdownMode::Unbounded)
+                            .await;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {}
                 }
 
-                if let Some(ext_wf) = workflows.get(&task.workflow_definition_hash) {
-                    match self
+                let Some(ext_wf) = workflows.get(&task.workflow_definition_hash) else {
+                    continue;
+                };
+
+                let permit = if let Some(p) = held_permit.take() {
+                    p
+                } else {
+                    match acquire_permit_or_shutdown(&semaphore, &mut in_flight, &mut cmd_rx).await
+                    {
+                        Ok(p) => p,
+                        Err(mode) => {
+                            tracing::info!(worker_id = %worker.worker_id, "Worker shutting down while waiting for concurrency slot");
+                            return worker.finish_shutdown(&mut in_flight, mode).await;
+                        }
+                    }
+                };
+
+                let w = Arc::clone(&worker);
+                let exec = Arc::clone(&executor);
+                in_flight.spawn(async move {
+                    let _permit = permit;
+                    match w
                         .execute_external_task(
                             &ext_wf,
                             &task.workflow_definition_hash,
-                            &executor,
+                            &exec,
                             &task,
                         )
                         .await
                     {
                         Err(ref e) if e.is_timeout() => {
                             tracing::warn!(
-                                worker_id = %self.worker_id,
+                                worker_id = %w.worker_id,
                                 instance_id = %task.instance_id,
                                 error = %e,
                                 "Task timed out — workflow settled, worker continuing"
                             );
                         }
                         Ok(_) => {
-                            tracing::info!(worker_id = %self.worker_id, "completed task");
+                            tracing::info!(worker_id = %w.worker_id, "completed task");
                         }
                         Err(e) => {
                             tracing::error!(
-                                worker_id = %self.worker_id,
+                                worker_id = %w.worker_id,
                                 instance_id = %task.instance_id,
                                 error = %e,
                                 "task execution failed"
                             );
                         }
                     }
-                }
+                });
             }
+            drop(held_permit);
         }
     }
 
@@ -459,56 +631,17 @@ where
         hint.tags.iter().all(|t| self.tags.contains(t))
     }
 
-    /// `Ok(true)` if the hinted task was claimed and executed (or its
-    /// execution failed non-fatally), `Ok(false)` to fall through to the
-    /// full polling scan, `Err(e)` on a fatal task timeout.
-    async fn try_hinted_execute(
-        &self,
-        hint: &TaskWakeupHint,
-        workflows: &LiveWorkflowIndex,
-        executor: &ExternalTaskExecutor,
-    ) -> Result<bool, crate::error::RuntimeError> {
-        let Some(task) = self.backend.find_hinted_task(hint).await? else {
-            return Ok(false);
-        };
-        let Some(ext_wf) = workflows.get(&task.workflow_definition_hash) else {
-            return Ok(false);
-        };
-        match self
-            .execute_external_task(&ext_wf, &task.workflow_definition_hash, executor, &task)
-            .await
-        {
-            Err(ref e) if e.is_timeout() => {
-                tracing::warn!(
-                    worker_id = %self.worker_id,
-                    instance_id = %task.instance_id,
-                    error = %e,
-                    "Hinted task timed out — workflow settled, worker continuing"
-                );
-            }
-            Ok(_) => tracing::info!(worker_id = %self.worker_id, "completed hinted task"),
-            Err(e) => {
-                tracing::error!(
-                    worker_id = %self.worker_id,
-                    instance_id = %task.instance_id,
-                    error = %e,
-                    "hinted task execution failed"
-                );
-            }
-        }
-        Ok(true)
-    }
-
-    /// The actor loop: poll for tasks, execute them, respond to shutdown.
+    /// The actor loop for typed workflows: poll for tasks, execute up to
+    /// `max_concurrent_tasks` concurrently, and respond to shutdown/drain.
     #[allow(clippy::too_many_lines)]
     async fn run_actor_loop<C, Input, M>(
-        &self,
+        worker: Arc<Self>,
         poll_interval: Duration,
         workflows: WorkflowRegistry<C, Input, M>,
         mut cmd_rx: mpsc::Receiver<WorkerCommand>,
     ) -> Result<(), crate::error::RuntimeError>
     where
-        Input: Send + 'static,
+        Input: Send + Sync + 'static,
         M: Send + Sync + 'static,
         C: Codec
             + EnvelopeCodec
@@ -516,47 +649,62 @@ where
             + sealed::EncodeValue<Input>
             + 'static,
     {
-        let mut interval = staggered_poll_interval(&self.worker_id, poll_interval);
+        let mut interval = staggered_poll_interval(&worker.worker_id, poll_interval);
         let mut error_backoff: Option<Duration> = None;
+        let semaphore = Arc::new(Semaphore::new(worker.max_concurrent_tasks.get()));
+        let mut in_flight: JoinSet<()> = JoinSet::new();
 
         loop {
+            let first_permit =
+                match acquire_permit_or_shutdown(&semaphore, &mut in_flight, &mut cmd_rx).await {
+                    Ok(permit) => permit,
+                    Err(mode) => {
+                        tracing::info!(worker_id = %worker.worker_id, "Worker shutting down");
+                        return worker.finish_shutdown(&mut in_flight, mode).await;
+                    }
+                };
+
             let hint = tokio::select! {
                 biased;
 
                 cmd = cmd_rx.recv() => {
-                    match cmd {
-                        Some(WorkerCommand::Shutdown) | None => {
-                            tracing::info!(worker_id = %self.worker_id, "Worker shutting down");
-                            return Ok(());
-                        }
-                    }
+                    drop(first_permit);
+                    let mode = shutdown_mode_from_cmd(cmd);
+                    tracing::info!(worker_id = %worker.worker_id, "Worker shutting down");
+                    return worker.finish_shutdown(&mut in_flight, mode).await;
+                }
+                _ = in_flight.join_next(), if !in_flight.is_empty() => {
+                    drop(first_permit);
+                    continue;
                 }
                 _ = interval.tick() => {
-                    tracing::trace!(worker_id = %self.worker_id, "fallback poll tick");
+                    tracing::trace!(worker_id = %worker.worker_id, "fallback poll tick");
                     None
                 }
-                hint = self.backend.wait_for_wakeup(poll_interval) => {
+                hint = worker.backend.wait_for_wakeup(poll_interval) => {
                     match hint {
                         Ok(hint) => {
                             error_backoff = None;
                             tracing::debug!(
-                                worker_id = %self.worker_id,
+                                worker_id = %worker.worker_id,
                                 has_hint = hint.is_some(),
                                 "wakeup notification",
                             );
                             hint
                         }
                         Err(e) => {
+                            drop(first_permit);
+                            worker.notify_poll_error(&e.to_string());
                             let delay = next_poll_backoff(&mut error_backoff);
                             tracing::warn!(
-                                worker_id = %self.worker_id,
+                                worker_id = %worker.worker_id,
                                 error = %e,
                                 backoff_ms = delay.as_millis(),
                                 "wait_for_wakeup failed; backing off",
                             );
-                            if sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
-                                tracing::info!(worker_id = %self.worker_id, "Worker shutting down during backoff");
-                                return Ok(());
+                            if let Some(mode) = sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
+                                tracing::info!(worker_id = %worker.worker_id, "Worker shutting down during backoff");
+                                return worker.finish_shutdown(&mut in_flight, mode).await;
                             }
                             continue;
                         }
@@ -565,24 +713,32 @@ where
             };
 
             if let Some(h) = hint.as_ref()
-                && !self.can_handle_hint(h, &workflows)
+                && !worker.can_handle_hint(h, &workflows)
             {
+                drop(first_permit);
                 tracing::trace!(
-                    worker_id = %self.worker_id,
+                    worker_id = %worker.worker_id,
                     instance_id = %h.instance_id,
                     "skipping wakeup, hint not handleable here",
                 );
                 continue;
             }
 
-            let available_tasks = match self
+            let free_slots = semaphore.available_permits().saturating_add(1);
+            let fetch_limit = worker.batch_size.get().max(free_slots).min(
+                worker
+                    .batch_size
+                    .get()
+                    .max(worker.max_concurrent_tasks.get()),
+            );
+            let available_tasks = match worker
                 .backend
                 .find_available_tasks(
-                    &self.worker_id,
-                    self.batch_size.get(),
-                    chrono::Duration::from_std(self.aging_interval)
+                    &worker.worker_id,
+                    fetch_limit,
+                    chrono::Duration::from_std(worker.aging_interval)
                         .unwrap_or(chrono::Duration::MAX),
-                    &self.tags,
+                    &worker.tags,
                 )
                 .await
             {
@@ -591,57 +747,85 @@ where
                     tasks
                 }
                 Err(e) => {
+                    drop(first_permit);
+                    worker.notify_poll_error(&e.to_string());
                     let delay = next_poll_backoff(&mut error_backoff);
                     tracing::warn!(
-                        worker_id = %self.worker_id,
+                        worker_id = %worker.worker_id,
                         error = %e,
                         backoff_ms = delay.as_millis(),
                         "find_available_tasks failed; backing off",
                     );
-                    if sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
-                        tracing::info!(worker_id = %self.worker_id, "Worker shutting down during backoff");
-                        return Ok(());
+                    if let Some(mode) = sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
+                        tracing::info!(worker_id = %worker.worker_id, "Worker shutting down during backoff");
+                        return worker.finish_shutdown(&mut in_flight, mode).await;
                     }
                     continue;
                 }
             };
 
+            let mut held_permit = Some(first_permit);
             for task in available_tasks {
-                if let Ok(WorkerCommand::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) =
-                    cmd_rx.try_recv()
-                {
-                    tracing::info!(worker_id = %self.worker_id, "Worker shutting down mid-batch");
-                    return Ok(());
+                match cmd_rx.try_recv() {
+                    Ok(cmd) => {
+                        drop(held_permit);
+                        tracing::info!(worker_id = %worker.worker_id, "Worker shutting down mid-batch");
+                        return worker
+                            .finish_shutdown(&mut in_flight, shutdown_mode_from_cmd(Some(cmd)))
+                            .await;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        drop(held_permit);
+                        tracing::info!(worker_id = %worker.worker_id, "Worker shutting down mid-batch");
+                        return worker
+                            .finish_shutdown(&mut in_flight, ShutdownMode::Unbounded)
+                            .await;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {}
                 }
 
-                if let Some((_, workflow)) = workflows
+                let Some(workflow) = workflows
                     .iter()
                     .find(|(hash, _)| *hash == task.workflow_definition_hash)
-                {
-                    let instance_id = Arc::clone(&task.instance_id);
-                    match self.execute_task(workflow.as_ref(), task).await {
+                    .map(|(_, wf)| Arc::clone(wf))
+                else {
+                    continue;
+                };
+
+                let permit = if let Some(p) = held_permit.take() {
+                    p
+                } else {
+                    match acquire_permit_or_shutdown(&semaphore, &mut in_flight, &mut cmd_rx).await
+                    {
+                        Ok(p) => p,
+                        Err(mode) => {
+                            tracing::info!(worker_id = %worker.worker_id, "Worker shutting down while waiting for concurrency slot");
+                            return worker.finish_shutdown(&mut in_flight, mode).await;
+                        }
+                    }
+                };
+
+                let w = Arc::clone(&worker);
+                in_flight.spawn(async move {
+                    let _permit = permit;
+                    match w.execute_task(&workflow, task).await {
                         Err(ref e) if e.is_timeout() => {
                             tracing::warn!(
-                                worker_id = %self.worker_id,
-                                instance_id = %instance_id,
+                                worker_id = %w.worker_id,
                                 error = %e,
                                 "Task timed out — workflow settled, worker continuing"
                             );
                         }
                         Ok(_) => {
-                            tracing::info!(worker_id = %self.worker_id, "completed task");
+                            tracing::info!(worker_id = %w.worker_id, "completed task");
                         }
                         Err(e) => {
-                            tracing::error!(
-                                worker_id = %self.worker_id,
-                                instance_id = %instance_id,
-                                error = %e,
-                                "task execution failed"
-                            );
+                            tracing::error!(worker_id = %w.worker_id, error = %e, "task execution failed");
                         }
                     }
-                }
+                });
             }
+            drop(held_permit);
         }
     }
 }

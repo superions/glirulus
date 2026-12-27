@@ -2,7 +2,10 @@
 
 use glirulus_core::codec;
 use glirulus_core::snapshot::{SnapshotStatus, WorkflowSnapshot};
-use glirulus_persistence::{BackendError, CreateOutcome, SnapshotStore};
+use glirulus_persistence::{
+    BackendError, CreateOutcome, SnapshotStore, WorkflowFilter, WorkflowPage, WorkflowSummary,
+    decode_workflow_cursor, encode_workflow_cursor,
+};
 use sqlx::Row;
 
 use crate::backend::PostgresBackend;
@@ -160,10 +163,317 @@ where
             })
             .collect()
     }
+
+    #[tracing::instrument(
+        name = "db.list_workflows",
+        skip(self, filter),
+        fields(db.system = "postgresql"),
+        err(level = tracing::Level::ERROR),
+    )]
+    async fn list_workflows(&self, filter: WorkflowFilter) -> Result<WorkflowPage, BackendError> {
+        let limit = filter.effective_limit();
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let cursor = match filter.cursor.as_deref() {
+            Some(c) => Some(decode_workflow_cursor(c)?),
+            None => None,
+        };
+        let status_str = filter.status.map(|st| st.as_ref().to_string());
+        let def_hash_bytes = filter.definition_hash.map(|h| h.as_bytes().to_vec());
+        let cursor_ts = cursor.as_ref().map(|(ts, _)| *ts);
+        let cursor_id = cursor.as_ref().map(|(_, id)| id.as_str());
+
+        let rows = sqlx::query(
+            "SELECT instance_id, definition_hash, status, started_at, updated_at,
+                    completed_task_count, error
+             FROM sayiir_workflow_snapshots
+             WHERE ($1::text IS NULL OR status = $1)
+               AND ($2::bytea IS NULL OR definition_hash = $2)
+               AND ($3::timestamptz IS NULL OR updated_at >= $3)
+               AND ($4::timestamptz IS NULL OR updated_at <= $4)
+               AND ($5::timestamptz IS NULL OR (updated_at, instance_id) < ($5, $6))
+             ORDER BY updated_at DESC, instance_id DESC
+             LIMIT $7",
+        )
+        .bind(status_str.as_deref())
+        .bind(def_hash_bytes.as_deref())
+        .bind(filter.updated_after)
+        .bind(filter.updated_before)
+        .bind(cursor_ts)
+        .bind(cursor_id)
+        .bind(fetch_limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(PgError)?;
+
+        let mut items = Vec::with_capacity(rows.len().min(limit));
+        let has_more = rows.len() > limit;
+        for row in rows.into_iter().take(limit) {
+            let instance_id: String = row.try_get("instance_id").map_err(PgError)?;
+            let def_bytes: Vec<u8> = row.try_get("definition_hash").map_err(PgError)?;
+            let definition_hash =
+                glirulus_core::DefinitionHash::from_slice(&def_bytes).map_err(|_| {
+                    BackendError::Backend(format!(
+                        "invalid definition_hash length {} for instance {instance_id}",
+                        def_bytes.len()
+                    ))
+                })?;
+            let status_raw: String = row.try_get("status").map_err(PgError)?;
+            let status: SnapshotStatus = status_raw.parse().map_err(|_| {
+                BackendError::Backend(format!(
+                    "unknown workflow status '{status_raw}' for instance {instance_id}"
+                ))
+            })?;
+            let created_at: chrono::DateTime<chrono::Utc> =
+                row.try_get("started_at").map_err(PgError)?;
+            let updated_at: chrono::DateTime<chrono::Utc> =
+                row.try_get("updated_at").map_err(PgError)?;
+            let completed_raw: i32 = row.try_get("completed_task_count").map_err(PgError)?;
+            let completed_task_count = u32::try_from(completed_raw).unwrap_or(0);
+            let error: Option<String> = row.try_get("error").map_err(PgError)?;
+
+            items.push(WorkflowSummary {
+                instance_id,
+                definition_hash,
+                status,
+                created_at,
+                updated_at,
+                completed_task_count,
+                error,
+            });
+        }
+
+        let next_cursor = if has_more {
+            items
+                .last()
+                .map(|last| encode_workflow_cursor(last.updated_at, &last.instance_id))
+        } else {
+            None
+        };
+
+        Ok(WorkflowPage { items, next_cursor })
+    }
 }
 
 // Explicit retry appends a checkpoint, retaining all prior history/results.
 impl<C: codec::SnapshotCodec> PostgresBackend<C> {
+    /// Load and hydrate a workflow snapshot inside a caller's open PostgreSQL transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::NotFound`] if the instance does not exist, or a
+    /// database/serialization error on failure.
+    pub async fn load_snapshot_in(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        instance_id: &str,
+    ) -> Result<WorkflowSnapshot, BackendError> {
+        let row = sqlx::query(
+            "SELECT history_version, trace_parent
+             FROM sayiir_workflow_snapshots
+             WHERE instance_id = $1",
+        )
+        .bind(instance_id)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(PgError)?
+        .ok_or_else(|| BackendError::NotFound(instance_id.to_string()))?;
+
+        let history_version: i64 = row.try_get("history_version").map_err(PgError)?;
+        let data = self
+            .fetch_blob(&mut *connection, instance_id, history_version)
+            .await?;
+        let mut snapshot = self.decode(&data)?;
+        snapshot.trace_parent = row.try_get("trace_parent").map_err(PgError)?;
+        let outputs = crate::history::fetch_task_outputs(&mut *connection, instance_id).await?;
+        snapshot.hydrate_task_outputs(outputs);
+        Ok(snapshot)
+    }
+
+    /// Delete up to `batch_limit` terminal (`Completed`, `Failed`, `Cancelled`)
+    /// workflow instances older than `older_than`, along with all associated
+    /// history, task output, event, signal, and claim rows.
+    ///
+    /// Active (`InProgress`, `Paused`) workflows are never modified.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the PostgreSQL transaction or delete statements fail.
+    #[tracing::instrument(
+        name = "db.prune_terminal_workflows",
+        skip(self),
+        fields(db.system = "postgresql", batch_limit),
+        err(level = tracing::Level::ERROR),
+    )]
+    pub async fn prune_terminal_workflows(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+        batch_limit: usize,
+    ) -> Result<u64, BackendError> {
+        if batch_limit == 0 {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin().await.map_err(PgError)?;
+        let rows = sqlx::query(
+            "SELECT instance_id
+             FROM sayiir_workflow_snapshots
+             WHERE status IN ('Completed', 'Failed', 'Cancelled')
+               AND COALESCE(completed_at, updated_at) < $1
+             ORDER BY COALESCE(completed_at, updated_at) ASC, instance_id ASC
+             LIMIT $2
+             FOR UPDATE SKIP LOCKED",
+        )
+        .bind(older_than)
+        .bind(i64::try_from(batch_limit).unwrap_or(i64::MAX))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PgError)?;
+
+        if rows.is_empty() {
+            tx.commit().await.map_err(PgError)?;
+            return Ok(0);
+        }
+
+        let mut victims = Vec::with_capacity(rows.len());
+        for row in rows {
+            victims.push(row.try_get::<String, _>("instance_id").map_err(PgError)?);
+        }
+
+        for table in crate::WORKFLOW_CHILD_TABLES {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE instance_id = ANY($1)"
+            )))
+            .bind(&victims)
+            .execute(&mut *tx)
+            .await
+            .map_err(PgError)?;
+        }
+
+        let result =
+            sqlx::query("DELETE FROM sayiir_workflow_snapshots WHERE instance_id = ANY($1)")
+                .bind(&victims)
+                .execute(&mut *tx)
+                .await
+                .map_err(PgError)?;
+
+        tx.commit().await.map_err(PgError)?;
+        Ok(result.rows_affected())
+    }
+
+    /// Delete up to `batch_limit` superseded `sayiir_workflow_snapshot_history`
+    /// rows while retaining:
+    /// 1. the current `history_version` referenced by each snapshot,
+    /// 2. the latest `keep_latest_n.max(1)` history rows per instance, and
+    /// 3. the most recent `InProgress` history row per instance (required by
+    ///    `TaskResultStore::load_task_result` fallback on terminal workflows).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the PostgreSQL delete query fails.
+    #[tracing::instrument(
+        name = "db.compact_snapshot_history",
+        skip(self),
+        fields(db.system = "postgresql", keep_latest_n, batch_limit),
+        err(level = tracing::Level::ERROR),
+    )]
+    pub async fn compact_snapshot_history(
+        &self,
+        keep_latest_n: usize,
+        batch_limit: usize,
+    ) -> Result<u64, BackendError> {
+        if batch_limit == 0 {
+            return Ok(0);
+        }
+        let keep = i64::try_from(keep_latest_n.max(1)).unwrap_or(i64::MAX);
+        let limit = i64::try_from(batch_limit).unwrap_or(i64::MAX);
+
+        let result = sqlx::query(
+            "WITH latest_in_progress AS (
+                 SELECT instance_id, MAX(version) AS max_ip_version
+                 FROM sayiir_workflow_snapshot_history
+                 WHERE status = 'InProgress'
+                 GROUP BY instance_id
+             ),
+             ranked AS (
+                 SELECT h.instance_id,
+                        h.version,
+                        s.history_version AS current_version,
+                        lip.max_ip_version,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY h.instance_id ORDER BY h.version DESC
+                        ) AS rn
+                 FROM sayiir_workflow_snapshot_history h
+                 JOIN sayiir_workflow_snapshots s ON s.instance_id = h.instance_id
+                 LEFT JOIN latest_in_progress lip ON lip.instance_id = h.instance_id
+             ),
+             victims AS (
+                 SELECT instance_id, version
+                 FROM ranked
+                 WHERE rn > $1
+                   AND version < current_version
+                   AND (max_ip_version IS NULL OR version <> max_ip_version)
+                 ORDER BY instance_id ASC, version ASC
+                 LIMIT $2
+             )
+             DELETE FROM sayiir_workflow_snapshot_history h
+             USING victims v
+             WHERE h.instance_id = v.instance_id
+               AND h.version = v.version",
+        )
+        .bind(keep)
+        .bind(limit)
+        .execute(&self.pool)
+        .await
+        .map_err(PgError)?;
+
+        Ok(result.rows_affected())
+    }
+
+    /// Delete up to `batch_limit` already-consumed `sayiir_workflow_events` rows
+    /// whose `consumed_at` timestamp is strictly older than `older_than`.
+    ///
+    /// Unconsumed events (`consumed_at IS NULL`) are never touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the PostgreSQL delete query fails.
+    #[tracing::instrument(
+        name = "db.prune_consumed_events",
+        skip(self),
+        fields(db.system = "postgresql", batch_limit),
+        err(level = tracing::Level::ERROR),
+    )]
+    pub async fn prune_consumed_events(
+        &self,
+        older_than: chrono::DateTime<chrono::Utc>,
+        batch_limit: usize,
+    ) -> Result<u64, BackendError> {
+        if batch_limit == 0 {
+            return Ok(0);
+        }
+        let limit = i64::try_from(batch_limit).unwrap_or(i64::MAX);
+
+        let result = sqlx::query(
+            "WITH victims AS (
+                 SELECT id
+                 FROM sayiir_workflow_events
+                 WHERE consumed_at IS NOT NULL
+                   AND consumed_at < $1
+                 ORDER BY consumed_at ASC, id ASC
+                 LIMIT $2
+                 FOR UPDATE SKIP LOCKED
+             )
+             DELETE FROM sayiir_workflow_events e
+             USING victims v
+             WHERE e.id = v.id",
+        )
+        .bind(older_than)
+        .bind(limit)
+        .execute(&self.pool)
+        .await
+        .map_err(PgError)?;
+
+        Ok(result.rows_affected())
+    }
     /// Atomically admit a snapshot inside a caller's open PostgreSQL transaction,
     /// returning whether it was newly created or already existed (with its
     /// existing definition hash and status).

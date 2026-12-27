@@ -2250,3 +2250,399 @@ async fn glir04_find_hinted_task_respects_eligible_definitions() {
     backend.set_eligible_definitions(vec![def_a]);
     assert!(backend.find_hinted_task(&hint).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn glir05_pruning_compaction_pagination_load_in_and_verify_schema() {
+    use chrono::Duration;
+    use glirulus_core::snapshot::SnapshotStatus;
+    use glirulus_persistence::{TaskResultStore, WorkflowFilter};
+
+    let (_c, backend, pool) = setup_with_pool(DEFAULT_PG_VERSION).await;
+    backend.verify_schema().await.unwrap();
+
+    let h1 = glirulus_core::DefinitionHash::from("hash-glir05-a");
+    let h2 = glirulus_core::DefinitionHash::from("hash-glir05-b");
+
+    // 1. Create a completed workflow with 4 history versions + a completed task output,
+    //    an active InProgress workflow, and a Paused workflow.
+    let mut s_done =
+        WorkflowSnapshot::with_initial_input("wf-05-done", h1, Bytes::from_static(b"1"));
+    s_done.update_position(ExecutionPosition::AtTask {
+        task_id: "t1".into(),
+    });
+    backend.save_snapshot(&mut s_done).await.unwrap();
+    s_done.mark_task_completed("t1".into(), Bytes::from_static(b"out-t1"));
+    s_done.update_position(ExecutionPosition::AtTask {
+        task_id: "t2".into(),
+    });
+    backend.save_snapshot(&mut s_done).await.unwrap();
+    s_done.mark_task_completed("t2".into(), Bytes::from_static(b"out-t2"));
+    backend.save_snapshot(&mut s_done).await.unwrap();
+    s_done.mark_completed(Bytes::from_static(b"final"));
+    backend.save_snapshot(&mut s_done).await.unwrap();
+
+    // Compact history keeping latest 1: must delete older rows while preserving
+    // BOTH current version AND latest InProgress row so TaskResultStore fallback works!
+    let compacted = backend.compact_snapshot_history(1, 100).await.unwrap();
+    assert!(
+        compacted >= 2,
+        "expected at least 2 old history rows compacted, got {compacted}"
+    );
+    assert_eq!(
+        backend
+            .load_task_result("wf-05-done", &"t1".into())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"out-t1".as_slice()),
+        "TaskResultStore fallback must survive compact_snapshot_history"
+    );
+
+    // 2. Seed additional workflows for cursor pagination & pruning
+    let mut s_active =
+        WorkflowSnapshot::with_initial_input("wf-05-active", h2, Bytes::from_static(b"1"));
+    s_active.update_position(ExecutionPosition::AtTask {
+        task_id: "t1".into(),
+    });
+    backend.save_snapshot(&mut s_active).await.unwrap();
+
+    let mut s_fail =
+        WorkflowSnapshot::with_initial_input("wf-05-fail", h1, Bytes::from_static(b"1"));
+    s_fail.mark_failed("boom".into());
+    backend.save_snapshot(&mut s_fail).await.unwrap();
+
+    // Cursor pagination (limit = 2) covers all 3 workflows stably with zero duplicates
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = backend
+            .list_workflows(WorkflowFilter {
+                limit: 2,
+                cursor: cursor.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        seen.extend(page.items.into_iter().map(|i| i.instance_id));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 3);
+    assert!(seen.contains(&"wf-05-done".to_string()));
+    assert!(seen.contains(&"wf-05-active".to_string()));
+    assert!(seen.contains(&"wf-05-fail".to_string()));
+
+    let only_h1_failed = backend
+        .list_workflows(WorkflowFilter {
+            status: Some(SnapshotStatus::Failed),
+            definition_hash: Some(h1),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(only_h1_failed.items.len(), 1);
+    assert_eq!(only_h1_failed.items[0].instance_id, "wf-05-fail");
+
+    // 3. Transactional load_snapshot_in sees uncommitted writes inside the same tx
+    let mut tx = pool.begin().await.unwrap();
+    let mut s_tx = WorkflowSnapshot::with_initial_input("wf-05-tx", h2, Bytes::from_static(b"9"));
+    s_tx.update_position(ExecutionPosition::AtTask {
+        task_id: "t1".into(),
+    });
+    backend
+        .create_snapshot_if_absent_outcome_in(&mut s_tx, &mut tx)
+        .await
+        .unwrap();
+    let loaded_in = backend.load_snapshot_in(&mut tx, "wf-05-tx").await.unwrap();
+    assert_eq!(loaded_in.instance_id.as_ref(), "wf-05-tx");
+    tx.rollback().await.unwrap();
+    assert!(backend.load_snapshot("wf-05-tx").await.is_err());
+
+    // 4. Prune consumed events only (keep unconsumed events intact)
+    sqlx::query(
+        "INSERT INTO sayiir_workflow_events (instance_id, signal_name, payload, consumed_at)
+         VALUES ('wf-05-active', 'ev', $1, now() - interval '2 hours'),
+                ('wf-05-active', 'ev', $2, NULL)",
+    )
+    .bind(b"old-consumed".as_slice())
+    .bind(b"still-pending".as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let pruned_events = backend
+        .prune_consumed_events(chrono::Utc::now() - Duration::hours(1), 10)
+        .await
+        .unwrap();
+    assert_eq!(pruned_events, 1);
+    let remaining_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sayiir_workflow_events WHERE instance_id = 'wf-05-active'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining_events, 1, "unconsumed event must not be pruned");
+
+    // 5. Prune terminal workflows in bounded batches without touching active workflow
+    sqlx::query(
+        "UPDATE sayiir_workflow_snapshots
+         SET completed_at = now() - interval '2 days', updated_at = now() - interval '2 days'
+         WHERE instance_id IN ('wf-05-done', 'wf-05-fail')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let pruned_1 = backend
+        .prune_terminal_workflows(chrono::Utc::now() - Duration::days(1), 1)
+        .await
+        .unwrap();
+    assert_eq!(pruned_1, 1);
+    let pruned_2 = backend
+        .prune_terminal_workflows(chrono::Utc::now() - Duration::days(1), 10)
+        .await
+        .unwrap();
+    assert_eq!(pruned_2, 1);
+    assert!(backend.load_snapshot("wf-05-active").await.is_ok());
+
+    // 6. verify_schema / from_pool_without_migrations rejects schemas missing migration 010 or 011
+    sqlx::query("CREATE SCHEMA missing_011")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE missing_011.sayiir_workflow_snapshots (LIKE public.sayiir_workflow_snapshots)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE missing_011.sayiir_workflow_snapshot_history (LIKE public.sayiir_workflow_snapshot_history)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE missing_011.sayiir_workflow_tasks (LIKE public.sayiir_workflow_tasks)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TABLE missing_011.sayiir_workflow_events (LIKE public.sayiir_workflow_events)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TABLE missing_011.sayiir_workflow_signals (LIKE public.sayiir_workflow_signals)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TABLE missing_011.sayiir_workflow_claims (LIKE public.sayiir_workflow_claims)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Drop migration 011 column `generation`
+    sqlx::query("ALTER TABLE missing_011.sayiir_workflow_claims DROP COLUMN generation")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let url = format!(
+        "postgresql://postgres:postgres@127.0.0.1:{}/postgres",
+        _c.get_host_port_ipv4(5432).await.unwrap()
+    );
+    let pool_missing_011 = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET search_path TO missing_011")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+    let err_011 =
+        PostgresBackend::<JsonCodec>::from_pool_without_migrations(pool_missing_011.clone())
+            .await
+            .err()
+            .expect("schema missing migration 011 generation column must fail verify_schema");
+    assert!(
+        err_011.to_string().contains("generation"),
+        "expected error mentioning missing generation column, got: {err_011}"
+    );
+    pool_missing_011.close().await;
+
+    // Also test missing migration 010 column `event_id`
+    sqlx::query("ALTER TABLE missing_011.sayiir_workflow_claims ADD COLUMN generation BIGINT NOT NULL DEFAULT 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE missing_011.sayiir_workflow_events DROP COLUMN event_id")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let pool_missing_010 = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET search_path TO missing_011")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+    let err_010 =
+        PostgresBackend::<JsonCodec>::from_pool_without_migrations(pool_missing_010.clone())
+            .await
+            .err()
+            .expect("schema missing migration 010 event_id column must fail verify_schema");
+    assert!(
+        err_010.to_string().contains("event_id"),
+        "expected error mentioning missing event_id column, got: {err_010}"
+    );
+    pool_missing_010.close().await;
+}
+
+#[tokio::test]
+async fn glir06_lazy_wakeup_zero_listen_connections_and_pg_worker_concurrency_observer() {
+    use glirulus_core::context::WorkflowContext;
+    use glirulus_core::registry::TaskRegistry;
+    use glirulus_core::snapshot::SnapshotStatus;
+    use glirulus_core::workflow::WorkflowBuilder;
+    use glirulus_runtime::{PooledWorker, WorkerObserver};
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let (_c, backend, pool) = setup_with_pool(DEFAULT_PG_VERSION).await;
+    // Client-only PostgresBackend must NOT spawn a LISTEN connection!
+    assert!(!backend.is_wakeup_listener_active());
+    let listen_conns_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_stat_activity
+         WHERE datname = current_database()
+           AND pid <> pg_backend_pid()
+           AND query ILIKE '%LISTEN%sayiir_task_ready%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        listen_conns_before, 0,
+        "client-only PostgresBackend must hold zero LISTEN connections"
+    );
+
+    // Attach via from_pool_without_migrations with custom wakeup channel capacity
+    let client_backend = PostgresBackend::<JsonCodec>::from_pool_without_migrations(pool.clone())
+        .await
+        .unwrap()
+        .with_wakeup_channel_capacity(256);
+    assert!(!client_backend.is_wakeup_listener_active());
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let active_c = Arc::clone(&active);
+    let peak_c = Arc::clone(&peak);
+
+    let ctx = WorkflowContext::new("pg-conc", Arc::new(JsonCodec), Arc::new(()));
+    let wf = WorkflowBuilder::new(ctx)
+        .then("work", move |x: u32| {
+            let active = Arc::clone(&active_c);
+            let peak = Arc::clone(&peak_c);
+            async move {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(x + 10)
+            }
+        })
+        .build()
+        .unwrap();
+    let def_hash = *wf.definition_hash();
+
+    for i in 0..4u32 {
+        let mut snap = WorkflowSnapshot::with_initial_input(
+            &format!("wf-pg-conc-{i}"),
+            def_hash,
+            Bytes::from(serde_json::to_vec(&i).unwrap()),
+        );
+        snap.update_position(ExecutionPosition::AtTask {
+            task_id: glirulus_core::TaskId::from("work"),
+        });
+        client_backend.save_snapshot(&mut snap).await.unwrap();
+    }
+
+    #[derive(Default)]
+    struct PgObs {
+        completed: Mutex<Vec<String>>,
+        terminal: Mutex<Vec<(String, SnapshotStatus)>>,
+    }
+    impl WorkerObserver for PgObs {
+        fn on_task_completed(
+            &self,
+            _worker_id: &str,
+            instance_id: &str,
+            _task_id: glirulus_core::TaskId,
+            _duration: Duration,
+        ) {
+            self.completed.lock().unwrap().push(instance_id.to_string());
+        }
+        fn on_workflow_terminal(
+            &self,
+            _worker_id: &str,
+            instance_id: &str,
+            status: SnapshotStatus,
+        ) {
+            self.terminal
+                .lock()
+                .unwrap()
+                .push((instance_id.to_string(), status));
+        }
+    }
+
+    let obs = Arc::new(PgObs::default());
+    let worker = PooledWorker::builder(backend.clone(), TaskRegistry::new())
+        .worker_id("pg-conc-worker")
+        .batch_size(NonZeroUsize::new(4).unwrap())
+        .max_concurrent_tasks(2)
+        .observer(Arc::clone(&obs) as Arc<dyn WorkerObserver>)
+        .build();
+    let handle = worker.spawn(Duration::from_millis(25), vec![(def_hash, Arc::new(wf))]);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if obs.terminal.lock().unwrap().len() >= 4 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pg worker"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        backend.is_wakeup_listener_active(),
+        "worker poll must lazily activate listener"
+    );
+    handle
+        .shutdown_graceful(Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    assert_eq!(obs.completed.lock().unwrap().len(), 4);
+    assert_eq!(obs.terminal.lock().unwrap().len(), 4);
+    assert!(
+        peak.load(Ordering::SeqCst) <= 2 && peak.load(Ordering::SeqCst) >= 1,
+        "peak concurrency must be bounded to <= 2, got {}",
+        peak.load(Ordering::SeqCst)
+    );
+}

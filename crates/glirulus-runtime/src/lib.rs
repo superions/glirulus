@@ -101,7 +101,7 @@ pub use runner::distributed::CheckpointingRunner;
 pub use runner::in_process::InProcessRunner;
 pub use worker::{
     ExternalTaskExecutor, ExternalWorkflow, LiveWorkflowIndex, PooledWorker, PooledWorkerBuilder,
-    WorkerHandle, WorkflowIndex, WorkflowRegistry,
+    WorkerHandle, WorkerObserver, WorkflowIndex, WorkflowRegistry,
 };
 
 pub use glirulus_core::branch_key::BranchKey;
@@ -115,4 +115,6 @@ pub use glirulus_core::task_context;
 pub use glirulus_core::workflow::ConflictPolicy;
 #[cfg(feature = "macros")]
 pub use glirulus_macros::{BranchKey, task, workflow};
-pub use glirulus_persistence::{self as persistence, CreateOutcome};
+pub use glirulus_persistence::{
+    self as persistence, CreateOutcome, WorkflowFilter, WorkflowPage, WorkflowSummary,
+};

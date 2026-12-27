@@ -333,6 +333,206 @@ pub enum CreateOutcome {
     },
 }
 
+/// Default page size for [`SnapshotStore::list_workflows`] when [`WorkflowFilter::limit`] is `0`.
+pub const DEFAULT_WORKFLOW_LIST_LIMIT: usize = 50;
+
+/// Maximum page size accepted by [`SnapshotStore::list_workflows`].
+pub const MAX_WORKFLOW_LIST_LIMIT: usize = 1000;
+
+/// Maximum encoded byte length accepted for a pagination cursor.
+const MAX_WORKFLOW_CURSOR_BYTES: usize = 1024;
+
+/// Query filter for bounded, cursor-paginated workflow listing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkflowFilter {
+    /// Optional status filter (`InProgress`, `Completed`, `Failed`, `Cancelled`, `Paused`).
+    pub status: Option<SnapshotStatus>,
+    /// Optional workflow definition hash filter.
+    pub definition_hash: Option<glirulus_core::DefinitionHash>,
+    /// Inclusive lower bound on `updated_at`.
+    pub updated_after: Option<chrono::DateTime<chrono::Utc>>,
+    /// Inclusive upper bound on `updated_at`.
+    pub updated_before: Option<chrono::DateTime<chrono::Utc>>,
+    /// Maximum number of items to return (`0` defaults to `50`; clamped to `1000`).
+    pub limit: usize,
+    /// Opaque keyset pagination cursor returned by a previous [`WorkflowPage::next_cursor`].
+    pub cursor: Option<String>,
+}
+
+impl WorkflowFilter {
+    /// Normalize `limit` into `1..=MAX_WORKFLOW_LIST_LIMIT`.
+    #[must_use]
+    pub fn effective_limit(&self) -> usize {
+        if self.limit == 0 {
+            DEFAULT_WORKFLOW_LIST_LIMIT
+        } else {
+            self.limit.min(MAX_WORKFLOW_LIST_LIMIT)
+        }
+    }
+}
+
+/// Lightweight metadata summary for a single workflow instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowSummary {
+    /// Workflow instance identifier.
+    pub instance_id: String,
+    /// Workflow definition hash.
+    pub definition_hash: glirulus_core::DefinitionHash,
+    /// Current lifecycle status.
+    pub status: SnapshotStatus,
+    /// Timestamp when the workflow was created.
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Timestamp when the workflow was last updated.
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    /// Number of completed tasks recorded on the snapshot.
+    pub completed_task_count: u32,
+    /// Terminal error message (if failed/cancelled with error).
+    pub error: Option<String>,
+}
+
+/// A single page of cursor-paginated workflow summaries ordered by `(updated_at DESC, instance_id DESC)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowPage {
+    /// Summaries in this page.
+    pub items: Vec<WorkflowSummary>,
+    /// Opaque cursor to pass into the next [`WorkflowFilter::cursor`], or `None` when exhausted.
+    pub next_cursor: Option<String>,
+}
+
+/// Encode a `(updated_at, instance_id)` keyset cursor for [`WorkflowPage::next_cursor`].
+#[must_use]
+pub fn encode_workflow_cursor(
+    updated_at: chrono::DateTime<chrono::Utc>,
+    instance_id: &str,
+) -> String {
+    use base64::Engine;
+    let raw = format!("{}:{instance_id}", updated_at.timestamp_micros());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes())
+}
+
+/// Decode a keyset cursor produced by [`encode_workflow_cursor`].
+///
+/// # Errors
+///
+/// Returns [`BackendError::Backend`] if the cursor is oversized, malformed base64,
+/// invalid UTF-8, or lacks a valid microsecond timestamp prefix.
+pub fn decode_workflow_cursor(
+    cursor: &str,
+) -> Result<(chrono::DateTime<chrono::Utc>, String), BackendError> {
+    use base64::Engine;
+    if cursor.len() > MAX_WORKFLOW_CURSOR_BYTES {
+        return Err(BackendError::Backend(
+            "workflow pagination cursor exceeds maximum length".into(),
+        ));
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor)
+        .map_err(|e| BackendError::Backend(format!("invalid workflow pagination cursor: {e}")))?;
+    let text = String::from_utf8(bytes).map_err(|e| {
+        BackendError::Backend(format!("invalid workflow pagination cursor UTF-8: {e}"))
+    })?;
+    let Some((ts_str, instance_id)) = text.split_once(':') else {
+        return Err(BackendError::Backend(
+            "invalid workflow pagination cursor format".into(),
+        ));
+    };
+    let micros: i64 = ts_str
+        .parse()
+        .map_err(|e| BackendError::Backend(format!("invalid cursor timestamp: {e}")))?;
+    let ts = chrono::DateTime::from_timestamp_micros(micros).ok_or_else(|| {
+        BackendError::Backend("workflow pagination cursor timestamp out of range".into())
+    })?;
+    Ok((ts, instance_id.to_string()))
+}
+
+/// Build a [`WorkflowSummary`] from a loaded [`WorkflowSnapshot`].
+#[must_use]
+pub fn summary_from_snapshot(snapshot: &WorkflowSnapshot) -> WorkflowSummary {
+    let created_at = i64::try_from(snapshot.created_at)
+        .ok()
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+    let updated_at = i64::try_from(snapshot.updated_at)
+        .ok()
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+    WorkflowSummary {
+        instance_id: snapshot.instance_id.to_string(),
+        definition_hash: snapshot.definition_hash,
+        status: SnapshotStatus::from(&snapshot.state),
+        created_at,
+        updated_at,
+        completed_task_count: u32::try_from(snapshot.completed_task_count()).unwrap_or(u32::MAX),
+        error: snapshot.error_message().map(ToString::to_string),
+    }
+}
+
+/// Apply [`WorkflowFilter`] and keyset pagination to an arbitrary iterator of [`WorkflowSummary`].
+///
+/// # Errors
+///
+/// Returns [`BackendError::Backend`] if [`WorkflowFilter::cursor`] is invalid.
+pub fn paginate_workflow_summaries<I>(
+    items: I,
+    filter: &WorkflowFilter,
+) -> Result<WorkflowPage, BackendError>
+where
+    I: IntoIterator<Item = WorkflowSummary>,
+{
+    let cursor = match filter.cursor.as_deref() {
+        Some(c) => Some(decode_workflow_cursor(c)?),
+        None => None,
+    };
+    let limit = filter.effective_limit();
+    let mut filtered: Vec<WorkflowSummary> = items
+        .into_iter()
+        .filter(|s| filter.status.is_none_or(|st| s.status == st))
+        .filter(|s| {
+            filter
+                .definition_hash
+                .is_none_or(|h| s.definition_hash == h)
+        })
+        .filter(|s| {
+            filter
+                .updated_after
+                .is_none_or(|after| s.updated_at >= after)
+        })
+        .filter(|s| {
+            filter
+                .updated_before
+                .is_none_or(|before| s.updated_at <= before)
+        })
+        .filter(|s| match &cursor {
+            Some((cts, cid)) => {
+                s.updated_at < *cts
+                    || (s.updated_at == *cts && s.instance_id.as_str() < cid.as_str())
+            }
+            None => true,
+        })
+        .collect();
+
+    filtered.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.instance_id.cmp(&a.instance_id))
+    });
+
+    let has_more = filtered.len() > limit;
+    filtered.truncate(limit);
+    let next_cursor = if has_more {
+        filtered
+            .last()
+            .map(|last| encode_workflow_cursor(last.updated_at, &last.instance_id))
+    } else {
+        None
+    };
+
+    Ok(WorkflowPage {
+        items: filtered,
+        next_cursor,
+    })
+}
+
 /// Core snapshot CRUD operations.
 ///
 /// Every persistent backend must implement these 5 methods.
@@ -375,6 +575,28 @@ pub trait SnapshotStore: Send + Sync {
 
     /// List all snapshot instance IDs.
     fn list_snapshots(&self) -> impl Future<Output = Result<Vec<String>, BackendError>> + Send;
+
+    /// List workflow summaries with bounded, cursor-paginated filtering.
+    ///
+    /// Ordered deterministically by `(updated_at DESC, instance_id DESC)`.
+    /// Backends should override this with a server-side indexed query; the
+    /// default implementation falls back to [`Self::list_snapshots`] and
+    /// [`Self::load_snapshot`].
+    fn list_workflows(
+        &self,
+        filter: WorkflowFilter,
+    ) -> impl Future<Output = Result<WorkflowPage, BackendError>> + Send {
+        async move {
+            let ids = self.list_snapshots().await?;
+            let mut summaries = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Ok(snap) = self.load_snapshot(&id).await {
+                    summaries.push(summary_from_snapshot(&snap));
+                }
+            }
+            paginate_workflow_summaries(summaries, &filter)
+        }
+    }
 
     /// Save a workflow snapshot only if the caller still owns `claim`.
     ///

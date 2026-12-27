@@ -30,6 +30,9 @@ mod actor;
 pub const MIN_CLAIM_TTL: Duration = Duration::from_millis(2);
 mod continuation;
 mod dispatch;
+mod observer;
+
+pub use observer::WorkerObserver;
 
 /// A list of workflow definitions keyed by their definition hash.
 pub type WorkflowRegistry<C, Input, M> =
@@ -127,8 +130,10 @@ pub type ExternalTaskExecutor = Arc<
 >;
 
 /// Internal command sent from [`WorkerHandle`] to the actor loop.
+#[derive(Clone, Copy)]
 enum WorkerCommand {
     Shutdown,
+    GracefulDrain(Duration),
 }
 
 struct WorkerHandleInner<B> {
@@ -195,8 +200,12 @@ pub struct PooledWorker<B> {
     registry: Arc<TaskRegistry>,
     claim_ttl: Option<Duration>,
     batch_size: NonZeroUsize,
+    max_concurrent_tasks: NonZeroUsize,
     aging_interval: Duration,
     tags: Vec<String>,
+    observer: Option<Arc<dyn WorkerObserver>>,
+    active_claims:
+        Arc<std::sync::Mutex<std::collections::HashSet<(String, glirulus_core::TaskId)>>>,
 }
 
 impl<B> PooledWorker<B>
@@ -213,8 +222,8 @@ where
     ///
     /// # Heartbeat
     ///
-    /// Heartbeats are derived automatically from `claim_ttl` (TTL / 2).
-    /// With the default 5-minute TTL, heartbeats fire every 2.5 minutes.
+    /// Heartbeats are derived automatically from `claim_ttl` (`(ttl / 4).min(15s)`).
+    /// With the default 5-minute TTL, heartbeats fire every 15 seconds.
     ///
     pub fn new(worker_id: impl Into<String>, backend: B, registry: TaskRegistry) -> Self {
         Self {
@@ -223,8 +232,11 @@ where
             registry: Arc::new(registry),
             claim_ttl: Some(Duration::from_secs(300)), // Default 5 minutes
             batch_size: NonZeroUsize::MIN,             // Default: fetch one task at a time (1)
+            max_concurrent_tasks: NonZeroUsize::MIN,   // Default: sequential (1)
             aging_interval: Duration::from_secs(300),  // Default 5 minutes
             tags: vec![],
+            observer: None,
+            active_claims: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -295,6 +307,25 @@ where
         self
     }
 
+    /// Set the maximum number of tasks executed concurrently by this worker
+    /// (default: `1`, sequential).
+    ///
+    /// Bounded via an internal semaphore so each worker never exceeds `max`
+    /// simultaneous in-flight tasks. Values less than `1` are clamped to `1`.
+    #[must_use]
+    pub fn with_max_concurrent_tasks(mut self, max: usize) -> Self {
+        self.max_concurrent_tasks = NonZeroUsize::new(max).unwrap_or(NonZeroUsize::MIN);
+        self
+    }
+
+    /// Attach a [`WorkerObserver`] to receive inline task, lease, poll-error,
+    /// and terminal-workflow lifecycle notifications.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Arc<dyn WorkerObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
     /// Get a reference to the backend.
     #[must_use]
     pub fn backend(&self) -> &Arc<B> {
@@ -328,8 +359,10 @@ where
             registry,
             claim_ttl: Some(Duration::from_secs(300)),
             batch_size: NonZeroUsize::MIN,
+            max_concurrent_tasks: NonZeroUsize::MIN,
             aging_interval: Duration::from_secs(300),
             tags: vec![],
+            observer: None,
         }
     }
 }
@@ -355,8 +388,10 @@ pub struct PooledWorkerBuilder<B> {
     registry: TaskRegistry,
     claim_ttl: Option<Duration>,
     batch_size: NonZeroUsize,
+    max_concurrent_tasks: NonZeroUsize,
     aging_interval: Duration,
     tags: Vec<String>,
+    observer: Option<Arc<dyn WorkerObserver>>,
 }
 
 impl<B> PooledWorkerBuilder<B>
@@ -419,6 +454,21 @@ where
         self
     }
 
+    /// Set the maximum number of tasks executed concurrently by this worker
+    /// (default: `1`). Values less than `1` are clamped to `1`.
+    #[must_use]
+    pub fn max_concurrent_tasks(mut self, max: usize) -> Self {
+        self.max_concurrent_tasks = NonZeroUsize::new(max).unwrap_or(NonZeroUsize::MIN);
+        self
+    }
+
+    /// Attach a [`WorkerObserver`] for lifecycle callbacks.
+    #[must_use]
+    pub fn observer(mut self, observer: Arc<dyn WorkerObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
     /// Build the [`PooledWorker`].
     ///
     /// If no `worker_id` was set, generates one from `{hostname}-{pid}`.
@@ -431,8 +481,11 @@ where
             registry: Arc::new(self.registry),
             claim_ttl: self.claim_ttl,
             batch_size: self.batch_size,
+            max_concurrent_tasks: self.max_concurrent_tasks,
             aging_interval: self.aging_interval,
             tags: self.tags,
+            observer: self.observer,
+            active_claims: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 }
@@ -912,5 +965,560 @@ mod tests {
                 .state
                 .is_cancelled()
         );
+    }
+
+    #[tokio::test]
+    async fn test_max_concurrent_tasks_and_graceful_drain() {
+        use glirulus_core::context::WorkflowContext;
+        use glirulus_core::workflow::WorkflowBuilder;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let backend = InMemoryBackend::new();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let active_c = Arc::clone(&active);
+        let peak_c = Arc::clone(&peak);
+        let completed_c = Arc::clone(&completed);
+
+        let ctx = WorkflowContext::new("conc-wf", Arc::new(JsonCodec), Arc::new(()));
+        let wf = WorkflowBuilder::new(ctx)
+            .then("work", move |x: u32| {
+                let active = Arc::clone(&active_c);
+                let peak = Arc::clone(&peak_c);
+                let completed = Arc::clone(&completed_c);
+                async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    completed.fetch_add(1, Ordering::SeqCst);
+                    Ok(x + 1)
+                }
+            })
+            .build()
+            .unwrap();
+        let def_hash = *wf.definition_hash();
+
+        for i in 0..4u32 {
+            let mut snap = WorkflowSnapshot::with_initial_input(
+                &format!("wf-conc-{i}"),
+                def_hash,
+                bytes::Bytes::from(serde_json::to_vec(&i).unwrap()),
+            );
+            snap.update_position(glirulus_core::snapshot::ExecutionPosition::AtTask {
+                task_id: glirulus_core::TaskId::from("work"),
+            });
+            backend.save_snapshot(&mut snap).await.unwrap();
+        }
+
+        let worker = PooledWorker::builder(backend.clone(), TaskRegistry::new())
+            .worker_id("conc-worker")
+            .batch_size(NonZeroUsize::new(4).unwrap())
+            .max_concurrent_tasks(2)
+            .build();
+        let handle = worker.spawn(Duration::from_millis(15), vec![(def_hash, Arc::new(wf))]);
+
+        // Wait until at least 2 tasks are in flight, then initiate graceful drain
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        handle
+            .shutdown_graceful(Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        assert_eq!(completed.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "peak concurrency must be bounded to max_concurrent_tasks=2"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_graceful_drain_timeout_aborts_and_releases_claim() {
+        use glirulus_core::context::WorkflowContext;
+        use glirulus_core::workflow::WorkflowBuilder;
+        use glirulus_persistence::TaskClaimStore;
+
+        let backend = InMemoryBackend::new();
+        let ctx = WorkflowContext::new("hang-wf", Arc::new(JsonCodec), Arc::new(()));
+        let wf = WorkflowBuilder::new(ctx)
+            .then("hang", |x: u32| async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(x)
+            })
+            .build()
+            .unwrap();
+        let def_hash = *wf.definition_hash();
+        let mut snap = WorkflowSnapshot::with_initial_input(
+            "wf-hang-drain",
+            def_hash,
+            bytes::Bytes::from_static(b"1"),
+        );
+        snap.update_position(glirulus_core::snapshot::ExecutionPosition::AtTask {
+            task_id: glirulus_core::TaskId::from("hang"),
+        });
+        backend.save_snapshot(&mut snap).await.unwrap();
+
+        let worker = PooledWorker::new("hang-worker", backend.clone(), TaskRegistry::new());
+        let handle = worker.spawn(Duration::from_millis(10), vec![(def_hash, Arc::new(wf))]);
+
+        // Wait until task is claimed
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let err = handle.shutdown_graceful(Duration::from_millis(40)).await;
+        assert!(err.is_err(), "drain timeout must surface error");
+
+        // Claim must have been released cleanly so another worker can immediately claim it
+        let reclaimed = backend
+            .claim_task(
+                "wf-hang-drain",
+                &glirulus_core::TaskId::from("hang"),
+                "other-worker",
+                Some(chrono::Duration::seconds(30)),
+            )
+            .await
+            .unwrap();
+        assert!(
+            reclaimed.is_some(),
+            "aborted claim must be released on graceful drain timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_worker_observer_delivers_all_lifecycle_events_and_retains_retry_meta() {
+        use glirulus_core::context::WorkflowContext;
+        use glirulus_core::snapshot::SnapshotStatus;
+        use glirulus_core::task::RetryPolicy;
+        use glirulus_core::workflow::WorkflowBuilder;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct RecordingObserver {
+            started: Mutex<Vec<(String, u32)>>,
+            completed: Mutex<Vec<String>>,
+            failed: Mutex<Vec<(String, bool)>>,
+            terminal: Mutex<Vec<(String, SnapshotStatus)>>,
+            lease_lost: Mutex<Vec<String>>,
+            poll_errors: Mutex<Vec<String>>,
+        }
+
+        impl WorkerObserver for RecordingObserver {
+            fn on_task_started(
+                &self,
+                _worker_id: &str,
+                instance_id: &str,
+                _task_id: glirulus_core::TaskId,
+                attempt: u32,
+            ) {
+                self.started
+                    .lock()
+                    .unwrap()
+                    .push((instance_id.to_string(), attempt));
+            }
+            fn on_task_completed(
+                &self,
+                _worker_id: &str,
+                instance_id: &str,
+                _task_id: glirulus_core::TaskId,
+                _duration: Duration,
+            ) {
+                self.completed.lock().unwrap().push(instance_id.to_string());
+            }
+            fn on_task_failed(
+                &self,
+                _worker_id: &str,
+                instance_id: &str,
+                _task_id: glirulus_core::TaskId,
+                _error: &str,
+                will_retry: bool,
+            ) {
+                self.failed
+                    .lock()
+                    .unwrap()
+                    .push((instance_id.to_string(), will_retry));
+            }
+            fn on_workflow_terminal(
+                &self,
+                _worker_id: &str,
+                instance_id: &str,
+                status: SnapshotStatus,
+            ) {
+                self.terminal
+                    .lock()
+                    .unwrap()
+                    .push((instance_id.to_string(), status));
+            }
+            fn on_lease_lost(
+                &self,
+                _worker_id: &str,
+                instance_id: &str,
+                _task_id: glirulus_core::TaskId,
+            ) {
+                self.lease_lost
+                    .lock()
+                    .unwrap()
+                    .push(instance_id.to_string());
+            }
+            fn on_poll_error(&self, _worker_id: &str, error: &str) {
+                self.poll_errors.lock().unwrap().push(error.to_string());
+            }
+        }
+
+        // Wrapper backend that injects one transient poll error to exercise on_poll_error.
+        #[derive(Clone)]
+        struct OnePollErrorBackend {
+            inner: InMemoryBackend,
+            fail_once: Arc<AtomicBool>,
+        }
+        impl glirulus_persistence::SnapshotStore for OnePollErrorBackend {
+            async fn save_snapshot(
+                &self,
+                snapshot: &mut WorkflowSnapshot,
+            ) -> Result<(), glirulus_persistence::BackendError> {
+                self.inner.save_snapshot(snapshot).await
+            }
+            async fn save_task_result(
+                &self,
+                instance_id: &str,
+                task_id: &glirulus_core::TaskId,
+                output: bytes::Bytes,
+            ) -> Result<(), glirulus_persistence::BackendError> {
+                self.inner
+                    .save_task_result(instance_id, task_id, output)
+                    .await
+            }
+            async fn load_snapshot(
+                &self,
+                instance_id: &str,
+            ) -> Result<WorkflowSnapshot, glirulus_persistence::BackendError> {
+                self.inner.load_snapshot(instance_id).await
+            }
+            async fn delete_snapshot(
+                &self,
+                instance_id: &str,
+            ) -> Result<(), glirulus_persistence::BackendError> {
+                self.inner.delete_snapshot(instance_id).await
+            }
+            async fn list_snapshots(
+                &self,
+            ) -> Result<Vec<String>, glirulus_persistence::BackendError> {
+                self.inner.list_snapshots().await
+            }
+            async fn save_snapshot_fenced(
+                &self,
+                snapshot: &mut WorkflowSnapshot,
+                claim: &glirulus_core::task_claim::FencedTaskClaim,
+            ) -> Result<(), glirulus_persistence::BackendError> {
+                self.inner.save_snapshot_fenced(snapshot, claim).await
+            }
+            async fn save_task_result_fenced(
+                &self,
+                instance_id: &str,
+                task_id: &glirulus_core::TaskId,
+                output: bytes::Bytes,
+                claim: &glirulus_core::task_claim::FencedTaskClaim,
+            ) -> Result<(), glirulus_persistence::BackendError> {
+                self.inner
+                    .save_task_result_fenced(instance_id, task_id, output, claim)
+                    .await
+            }
+        }
+        impl glirulus_persistence::SignalStore for OnePollErrorBackend {
+            async fn store_signal(
+                &self,
+                instance_id: &str,
+                kind: SignalKind,
+                request: glirulus_core::snapshot::SignalRequest,
+            ) -> Result<(), glirulus_persistence::BackendError> {
+                self.inner.store_signal(instance_id, kind, request).await
+            }
+            async fn get_signal(
+                &self,
+                instance_id: &str,
+                kind: SignalKind,
+            ) -> Result<
+                Option<glirulus_core::snapshot::SignalRequest>,
+                glirulus_persistence::BackendError,
+            > {
+                self.inner.get_signal(instance_id, kind).await
+            }
+            async fn clear_signal(
+                &self,
+                instance_id: &str,
+                kind: SignalKind,
+            ) -> Result<(), glirulus_persistence::BackendError> {
+                self.inner.clear_signal(instance_id, kind).await
+            }
+            async fn send_event(
+                &self,
+                instance_id: &str,
+                signal_name: &str,
+                payload: bytes::Bytes,
+            ) -> Result<(), glirulus_persistence::BackendError> {
+                self.inner
+                    .send_event(instance_id, signal_name, payload)
+                    .await
+            }
+            async fn consume_event(
+                &self,
+                instance_id: &str,
+                signal_name: &str,
+            ) -> Result<Option<bytes::Bytes>, glirulus_persistence::BackendError> {
+                self.inner.consume_event(instance_id, signal_name).await
+            }
+        }
+        impl glirulus_persistence::TaskClaimStore for OnePollErrorBackend {
+            async fn claim_task(
+                &self,
+                instance_id: &str,
+                task_id: &glirulus_core::TaskId,
+                worker_id: &str,
+                ttl: Option<chrono::Duration>,
+            ) -> Result<
+                Option<glirulus_core::task_claim::TaskClaim>,
+                glirulus_persistence::BackendError,
+            > {
+                self.inner
+                    .claim_task(instance_id, task_id, worker_id, ttl)
+                    .await
+            }
+            async fn claim_task_fenced(
+                &self,
+                instance_id: &str,
+                task_id: &glirulus_core::TaskId,
+                worker_id: &str,
+                ttl: Option<chrono::Duration>,
+            ) -> Result<
+                Option<glirulus_core::task_claim::FencedTaskClaim>,
+                glirulus_persistence::BackendError,
+            > {
+                self.inner
+                    .claim_task_fenced(instance_id, task_id, worker_id, ttl)
+                    .await
+            }
+            async fn release_task_claim(
+                &self,
+                instance_id: &str,
+                task_id: &glirulus_core::TaskId,
+                worker_id: &str,
+            ) -> Result<(), glirulus_persistence::BackendError> {
+                self.inner
+                    .release_task_claim(instance_id, task_id, worker_id)
+                    .await
+            }
+            async fn extend_task_claim(
+                &self,
+                instance_id: &str,
+                task_id: &glirulus_core::TaskId,
+                worker_id: &str,
+                additional_ttl: chrono::Duration,
+            ) -> Result<(), glirulus_persistence::BackendError> {
+                self.inner
+                    .extend_task_claim(instance_id, task_id, worker_id, additional_ttl)
+                    .await
+            }
+            async fn find_available_tasks(
+                &self,
+                worker_id: &str,
+                limit: usize,
+                aging_interval: chrono::Duration,
+                worker_tags: &[String],
+            ) -> Result<
+                Vec<glirulus_core::task_claim::AvailableTask>,
+                glirulus_persistence::BackendError,
+            > {
+                if self.fail_once.swap(false, Ordering::SeqCst) {
+                    return Err(glirulus_persistence::BackendError::Backend(
+                        "transient poll error".into(),
+                    ));
+                }
+                self.inner
+                    .find_available_tasks(worker_id, limit, aging_interval, worker_tags)
+                    .await
+            }
+        }
+
+        let inner = InMemoryBackend::new();
+        let backend = OnePollErrorBackend {
+            inner: inner.clone(),
+            fail_once: Arc::new(AtomicBool::new(true)),
+        };
+        let observer = Arc::new(RecordingObserver::default());
+
+        let ctx_ok = WorkflowContext::new("obs-ok", Arc::new(JsonCodec), Arc::new(()));
+        let wf_ok = WorkflowBuilder::new(ctx_ok)
+            .then("step", |x: u32| async move { Ok(x + 1) })
+            .build()
+            .unwrap();
+        let ok_hash = *wf_ok.definition_hash();
+
+        struct BoomTask;
+        impl glirulus_core::task::CoreTask for BoomTask {
+            type Input = u32;
+            type Output = u32;
+            type Future = std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<u32, glirulus_core::error::BoxError>>
+                        + Send,
+                >,
+            >;
+            fn run(&self, _input: u32) -> Self::Future {
+                Box::pin(async move { Err("always fails".into()) })
+            }
+        }
+        impl glirulus_core::task::RegisterableTask for BoomTask {
+            fn task_id() -> &'static str {
+                "boom"
+            }
+            fn metadata() -> glirulus_core::task::TaskMetadata {
+                glirulus_core::task::TaskMetadata {
+                    retries: Some(RetryPolicy {
+                        max_retries: 1,
+                        initial_delay: Duration::from_millis(10),
+                        backoff_multiplier: 1.0,
+                        max_delay: Some(Duration::from_millis(50)),
+                    }),
+                    ..Default::default()
+                }
+            }
+        }
+        let ctx_fail = WorkflowContext::new("obs-fail", Arc::new(JsonCodec), Arc::new(()));
+        let wf_fail = WorkflowBuilder::new(ctx_fail)
+            .then_task_with(BoomTask)
+            .build()
+            .unwrap();
+        let fail_hash = *wf_fail.definition_hash();
+
+        let ctx_lease = WorkflowContext::new("obs-lease", Arc::new(JsonCodec), Arc::new(()));
+        let inner_steal = inner.clone();
+        let wf_lease = WorkflowBuilder::new(ctx_lease)
+            .then("stolen", move |x: u32| {
+                let inner_steal = inner_steal.clone();
+                async move {
+                    // Release and steal the claim so fenced commit triggers ClaimLost
+                    let _ = inner_steal
+                        .release_task_claim(
+                            "wf-obs-lease",
+                            &glirulus_core::TaskId::from("stolen"),
+                            "obs-worker",
+                        )
+                        .await;
+                    let _ = inner_steal
+                        .claim_task(
+                            "wf-obs-lease",
+                            &glirulus_core::TaskId::from("stolen"),
+                            "thief-worker",
+                            Some(chrono::Duration::seconds(30)),
+                        )
+                        .await;
+                    Ok(x)
+                }
+            })
+            .build()
+            .unwrap();
+        let lease_hash = *wf_lease.definition_hash();
+
+        for (id, hash, task) in [
+            ("wf-obs-ok", ok_hash, "step"),
+            ("wf-obs-fail", fail_hash, "boom"),
+            ("wf-obs-lease", lease_hash, "stolen"),
+        ] {
+            let mut snap =
+                WorkflowSnapshot::with_initial_input(id, hash, bytes::Bytes::from_static(b"1"));
+            snap.update_position(glirulus_core::snapshot::ExecutionPosition::AtTask {
+                task_id: glirulus_core::TaskId::from(task),
+            });
+            inner.save_snapshot(&mut snap).await.unwrap();
+        }
+
+        let worker = PooledWorker::builder(backend, TaskRegistry::new())
+            .worker_id("obs-worker")
+            .observer(Arc::clone(&observer) as Arc<dyn WorkerObserver>)
+            .build();
+        let handle = worker.spawn(
+            Duration::from_millis(15),
+            vec![
+                (ok_hash, Arc::new(wf_ok)),
+                (fail_hash, Arc::new(wf_fail)),
+                (lease_hash, Arc::new(wf_lease)),
+            ],
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let ok_done = inner
+                .load_snapshot("wf-obs-ok")
+                .await
+                .unwrap()
+                .state
+                .is_completed();
+            let fail_done = inner
+                .load_snapshot("wf-obs-fail")
+                .await
+                .unwrap()
+                .state
+                .is_failed();
+            let lease_seen = !observer.lease_lost.lock().unwrap().is_empty();
+            if ok_done && fail_done && lease_seen {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for observer events"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle
+            .shutdown_graceful(Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        assert!(
+            !observer.poll_errors.lock().unwrap().is_empty(),
+            "expected on_poll_error"
+        );
+        assert!(
+            observer
+                .completed
+                .lock()
+                .unwrap()
+                .contains(&"wf-obs-ok".to_string())
+        );
+        assert!(
+            observer
+                .lease_lost
+                .lock()
+                .unwrap()
+                .contains(&"wf-obs-lease".to_string())
+        );
+        assert!(
+            observer
+                .failed
+                .lock()
+                .unwrap()
+                .contains(&("wf-obs-fail".to_string(), true)),
+            "expected retryable failure event"
+        );
+        assert!(
+            observer
+                .failed
+                .lock()
+                .unwrap()
+                .contains(&("wf-obs-fail".to_string(), false)),
+            "expected terminal failure event"
+        );
+        let terms = observer.terminal.lock().unwrap().clone();
+        assert!(terms.contains(&("wf-obs-ok".to_string(), SnapshotStatus::Completed)));
+        assert!(terms.contains(&("wf-obs-fail".to_string(), SnapshotStatus::Failed)));
+
+        // Verify terminal Failed snapshot retained retry-exhaustion metadata (GLIR-05)
+        let failed_snap = inner.load_snapshot("wf-obs-fail").await.unwrap();
+        let boom_tid = glirulus_core::TaskId::from("boom");
+        assert!(failed_snap.state.is_failed());
+        assert!(failed_snap.retries_exhausted(&boom_tid));
+        assert!(failed_snap.any_retries_exhausted());
+        assert_eq!(failed_snap.failed_task_attempts(&boom_tid), Some(1));
     }
 }

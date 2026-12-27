@@ -11,7 +11,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 
 use crate::error::PgError;
-use crate::wakeup::WakeupListener;
+use crate::wakeup::LazyWakeupListener;
 
 /// Minimum supported PostgreSQL major version.
 const MIN_PG_MAJOR_VERSION: u32 = 13;
@@ -80,7 +80,7 @@ pub struct PoolOptions {
 pub struct PostgresBackend<C> {
     pub(crate) pool: PgPool,
     pub(crate) codec: C,
-    pub(crate) wakeup: Arc<WakeupListener>,
+    pub(crate) wakeup: Arc<LazyWakeupListener>,
     pub(crate) eligible_definitions: Arc<std::sync::RwLock<Option<Vec<Vec<u8>>>>>,
     pub(crate) wait_arbitrator:
         Arc<std::sync::RwLock<Option<Arc<dyn crate::signal_store::WaitArbitrator>>>>,
@@ -187,22 +187,62 @@ where
     }
 
     /// Attach a caller-managed pool/schema without running library DDL.
+    ///
+    /// Verifies PostgreSQL server version and validates all 6 required workflow
+    /// tables plus migration `010` and `011` columns/types via [`verify_pool_schema`].
+    /// Does **not** spawn a `LISTEN` connection until [`Self::enable_wakeup_listener`]
+    /// or `wait_for_wakeup` is called.
+    ///
     /// # Errors
     ///
     /// Returns an error if the PostgreSQL server version check or schema verification fails.
     pub async fn from_pool_without_migrations(pool: PgPool) -> Result<Self, BackendError> {
         check_pg_version(&pool).await?;
-        sqlx::query("SELECT instance_id, history_version, definition_hash FROM sayiir_workflow_snapshots LIMIT 0")
-      .execute(&pool)
-      .await
-      .map_err(PgError)?;
+        verify_pool_schema(&pool).await?;
         Ok(Self {
-            wakeup: WakeupListener::spawn(pool.clone()),
+            wakeup: Arc::new(LazyWakeupListener::new(pool.clone())),
             pool,
             codec: C::default(),
             eligible_definitions: Arc::new(std::sync::RwLock::new(None)),
             wait_arbitrator: Arc::new(std::sync::RwLock::new(None)),
         })
+    }
+
+    /// Verify that the attached database contains all 6 required workflow tables
+    /// and all migration `010` / `011` columns and `BIGINT` version types.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Backend`] naming the first missing table, column,
+    /// or incompatible column type.
+    pub async fn verify_schema(&self) -> Result<(), BackendError> {
+        verify_pool_schema(&self.pool).await
+    }
+
+    /// Configure the bounded capacity of the lazy `LISTEN/NOTIFY` wakeup channel.
+    ///
+    /// Must be called before the listener starts (i.e. before the first
+    /// `wait_for_wakeup` or [`Self::enable_wakeup_listener`] call). Values less
+    /// than `1` are clamped to `1`.
+    #[must_use]
+    pub fn with_wakeup_channel_capacity(self, capacity: usize) -> Self {
+        self.wakeup.set_capacity(capacity);
+        self
+    }
+
+    /// Eagerly start the background `LISTEN sayiir_task_ready` connection.
+    ///
+    /// Workers start the listener automatically on their first `wait_for_wakeup`
+    /// call; client-only callers should leave it disabled to avoid holding an
+    /// idle `LISTEN` connection.
+    pub fn enable_wakeup_listener(&self) {
+        self.wakeup.enable();
+    }
+
+    /// Returns `true` if the background `LISTEN` connection has been started.
+    #[must_use]
+    pub fn is_wakeup_listener_active(&self) -> bool {
+        self.wakeup.is_active()
     }
 
     /// Limit polling to locally registered definitions before applying LIMIT.
@@ -238,7 +278,7 @@ where
             .await
             .map_err(|e| BackendError::Backend(format!("migration failed: {e}")))?;
 
-        let wakeup = WakeupListener::spawn(pool.clone());
+        let wakeup = Arc::new(LazyWakeupListener::new(pool.clone()));
 
         tracing::info!("postgres backend ready");
         Ok(Self {
@@ -356,4 +396,155 @@ fn duration_to_ms(d: Duration) -> i32 {
     } else {
         i32::try_from(ms).unwrap_or(i32::MAX)
     }
+}
+
+/// Required `(table_name, column_name, expected_type_prefix)` entries checked by
+/// [`verify_pool_schema`]. Covers all 6 Glirulus tables plus migration `010`
+/// (correlated events / `signal_name`) and migration `011` (`generation`,
+/// `BIGINT` `history_version` / `version`).
+const REQUIRED_SCHEMA_COLUMNS: &[(&str, &str, Option<&str>)] = &[
+    // sayiir_workflow_snapshots (migrations 001..011)
+    ("sayiir_workflow_snapshots", "instance_id", None),
+    ("sayiir_workflow_snapshots", "definition_hash", None),
+    ("sayiir_workflow_snapshots", "status", None),
+    ("sayiir_workflow_snapshots", "current_task_id", None),
+    ("sayiir_workflow_snapshots", "completed_task_count", None),
+    ("sayiir_workflow_snapshots", "error", None),
+    ("sayiir_workflow_snapshots", "position_kind", None),
+    ("sayiir_workflow_snapshots", "delay_wake_at", None),
+    ("sayiir_workflow_snapshots", "task_priority", None),
+    ("sayiir_workflow_snapshots", "task_tags", None),
+    ("sayiir_workflow_snapshots", "trace_parent", None),
+    ("sayiir_workflow_snapshots", "data_hash", None),
+    ("sayiir_workflow_snapshots", "started_at", None),
+    ("sayiir_workflow_snapshots", "updated_at", None),
+    ("sayiir_workflow_snapshots", "completed_at", None),
+    // Migration 010
+    ("sayiir_workflow_snapshots", "signal_name", None),
+    // Migration 011 (widened to BIGINT)
+    (
+        "sayiir_workflow_snapshots",
+        "history_version",
+        Some("bigint"),
+    ),
+    // sayiir_workflow_snapshot_history (migrations 001..011)
+    ("sayiir_workflow_snapshot_history", "instance_id", None),
+    (
+        "sayiir_workflow_snapshot_history",
+        "version",
+        Some("bigint"),
+    ),
+    ("sayiir_workflow_snapshot_history", "status", None),
+    ("sayiir_workflow_snapshot_history", "current_task_id", None),
+    ("sayiir_workflow_snapshot_history", "data", None),
+    ("sayiir_workflow_snapshot_history", "data_hash", None),
+    // sayiir_workflow_tasks
+    ("sayiir_workflow_tasks", "instance_id", None),
+    ("sayiir_workflow_tasks", "task_id", None),
+    ("sayiir_workflow_tasks", "status", None),
+    ("sayiir_workflow_tasks", "completed_at", None),
+    ("sayiir_workflow_tasks", "error", None),
+    ("sayiir_workflow_tasks", "output", None),
+    // sayiir_workflow_events (including migration 010 columns)
+    ("sayiir_workflow_events", "id", None),
+    ("sayiir_workflow_events", "instance_id", None),
+    ("sayiir_workflow_events", "signal_name", None),
+    ("sayiir_workflow_events", "payload", None),
+    ("sayiir_workflow_events", "event_id", Some("uuid")),
+    ("sayiir_workflow_events", "accepted_at", None),
+    ("sayiir_workflow_events", "consumed_at", None),
+    // sayiir_workflow_signals
+    ("sayiir_workflow_signals", "instance_id", None),
+    ("sayiir_workflow_signals", "kind", None),
+    ("sayiir_workflow_signals", "reason", None),
+    ("sayiir_workflow_signals", "requested_by", None),
+    ("sayiir_workflow_signals", "created_at", None),
+    // sayiir_workflow_claims (including migration 011 fencing generation)
+    ("sayiir_workflow_claims", "instance_id", None),
+    ("sayiir_workflow_claims", "task_id", None),
+    ("sayiir_workflow_claims", "worker_id", None),
+    ("sayiir_workflow_claims", "expires_at", None),
+    ("sayiir_workflow_claims", "generation", Some("bigint")),
+];
+
+/// Required workflow tables checked by [`verify_pool_schema`].
+const REQUIRED_SCHEMA_TABLES: &[&str] = &[
+    "sayiir_workflow_snapshots",
+    "sayiir_workflow_snapshot_history",
+    "sayiir_workflow_tasks",
+    "sayiir_workflow_events",
+    "sayiir_workflow_signals",
+    "sayiir_workflow_claims",
+];
+
+/// Verify that `pool` exposes all 6 Glirulus workflow tables and all columns
+/// and types required through migration `011` (`010` correlated event columns,
+/// `011` `generation BIGINT` and `BIGINT` history versions).
+///
+/// Uses `to_regclass(...)` and `pg_catalog.pg_attribute`, so it respects the
+/// connection's `search_path` without scanning any workflow data.
+///
+/// # Errors
+///
+/// Returns [`BackendError::Backend`] if any required table or column is missing
+/// or has an incompatible PostgreSQL type.
+pub async fn verify_pool_schema(pool: &PgPool) -> Result<(), BackendError> {
+    let tables: Vec<&str> = REQUIRED_SCHEMA_TABLES.to_vec();
+    let rows = sqlx::query(
+        "SELECT req.table_name,
+                to_regclass(req.table_name) IS NOT NULL AS table_exists,
+                a.attname AS column_name,
+                format_type(a.atttypid, a.atttypmod) AS column_type
+         FROM unnest($1::text[]) AS req(table_name)
+         LEFT JOIN pg_catalog.pg_attribute a
+           ON a.attrelid = to_regclass(req.table_name)
+          AND a.attnum > 0
+          AND NOT a.attisdropped",
+    )
+    .bind(&tables)
+    .fetch_all(pool)
+    .await
+    .map_err(PgError)?;
+
+    let mut present_tables = std::collections::HashSet::new();
+    let mut columns: std::collections::HashMap<(String, String), String> =
+        std::collections::HashMap::new();
+
+    for row in rows {
+        let table_name: String = row.try_get("table_name").map_err(PgError)?;
+        let table_exists: bool = row.try_get("table_exists").map_err(PgError)?;
+        if table_exists {
+            present_tables.insert(table_name.clone());
+        }
+        let col_name: Option<String> = row.try_get("column_name").map_err(PgError)?;
+        let col_type: Option<String> = row.try_get("column_type").map_err(PgError)?;
+        if let (Some(col), Some(ty)) = (col_name, col_type) {
+            columns.insert((table_name, col), ty);
+        }
+    }
+
+    for &table in REQUIRED_SCHEMA_TABLES {
+        if !present_tables.contains(table) {
+            return Err(BackendError::Backend(format!(
+                "schema verification failed: required table '{table}' is missing"
+            )));
+        }
+    }
+
+    for &(table, col, expected_type) in REQUIRED_SCHEMA_COLUMNS {
+        let Some(actual_type) = columns.get(&(table.to_string(), col.to_string())) else {
+            return Err(BackendError::Backend(format!(
+                "schema verification failed: required column '{table}.{col}' is missing"
+            )));
+        };
+        if let Some(expected) = expected_type
+            && actual_type != expected
+        {
+            return Err(BackendError::Backend(format!(
+                "schema verification failed: column '{table}.{col}' has type '{actual_type}', expected '{expected}'"
+            )));
+        }
+    }
+
+    Ok(())
 }

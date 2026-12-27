@@ -1055,6 +1055,42 @@ impl WorkflowSnapshot {
             .is_some_and(|rs| rs.attempts >= rs.policy.max_retries)
     }
 
+    /// Return the recorded retry attempt count for a task, if any.
+    ///
+    /// Retained on terminal [`WorkflowSnapshotState::Failed`] snapshots so
+    /// callers can inspect dead-letter retry counts without extra database reads.
+    #[must_use]
+    pub fn failed_task_attempts(&self, task_id: &crate::TaskId) -> Option<u32> {
+        self.task_retries.get(task_id).map(|rs| rs.attempts)
+    }
+
+    /// Return `true` if any task in this snapshot exhausted its retry policy.
+    ///
+    /// Allows callers inspecting a terminal [`WorkflowSnapshotState::Failed`]
+    /// snapshot to distinguish dead-letter retry exhaustion from immediate
+    /// non-retryable failure without extra queries.
+    #[must_use]
+    pub fn any_retries_exhausted(&self) -> bool {
+        self.task_retries
+            .values()
+            .any(|rs| rs.attempts >= rs.policy.max_retries)
+    }
+
+    /// Update the stored `last_error` and `last_failed_worker` on an existing
+    /// retry entry (for example on the final attempt that exhausts retries).
+    pub fn update_retry_last_error(
+        &mut self,
+        task_id: &crate::TaskId,
+        error: &str,
+        worker_id: Option<&str>,
+    ) {
+        if let Some(entry) = self.task_retries.get_mut(task_id) {
+            entry.last_error = truncate_error_message(error);
+            entry.last_failed_worker = worker_id.map(ToString::to_string);
+            self.updated_at = Self::current_timestamp();
+        }
+    }
+
     /// Get the current iteration for a loop, defaulting to 0.
     #[must_use]
     pub fn loop_iteration(&self, loop_id: &crate::TaskId) -> u32 {
@@ -1096,9 +1132,12 @@ impl WorkflowSnapshot {
     }
 
     /// Mark the workflow as failed with an error.
+    ///
+    /// Retains [`Self::task_retries`] metadata so callers inspecting terminal
+    /// `Failed` snapshots can distinguish dead-letter retry exhaustion from
+    /// immediate non-retryable failure without extra backend reads.
     pub fn mark_failed(&mut self, error: String) {
         self.task_deadline = None;
-        self.task_retries.clear();
         self.loop_iterations.clear();
         let error = if error.len() > crate::validation::MAX_ERROR_MESSAGE_BYTES {
             truncate_error_message(&error)
@@ -1530,6 +1569,31 @@ mod tests {
         assert!(snapshot.state.is_terminal());
         assert!(!snapshot.state.is_in_progress());
         assert!(snapshot.final_output_bytes().is_none());
+        assert!(!snapshot.any_retries_exhausted());
+    }
+
+    #[test]
+    fn test_mark_failed_retains_retry_exhaustion_metadata() {
+        let mut snapshot = WorkflowSnapshot::new("inst-retry", "hash-1".into());
+        let tid = crate::TaskId::from("flaky");
+        let policy = RetryPolicy {
+            max_retries: 2,
+            initial_delay: std::time::Duration::from_secs(1),
+            backoff_multiplier: 2.0,
+            max_delay: Some(std::time::Duration::from_secs(10)),
+        };
+        snapshot.record_retry(tid, &policy, "err 1", Some("w1"));
+        snapshot.record_retry(tid, &policy, "err 2", Some("w2"));
+        snapshot.update_retry_last_error(&tid, "final err 3", Some("w3"));
+        snapshot.mark_failed("final err 3".into());
+
+        assert!(snapshot.state.is_failed());
+        assert!(snapshot.retries_exhausted(&tid));
+        assert!(snapshot.any_retries_exhausted());
+        assert_eq!(snapshot.failed_task_attempts(&tid), Some(2));
+        let rs = snapshot.get_retry_state(&tid).unwrap();
+        assert_eq!(rs.last_error, "final err 3");
+        assert_eq!(rs.last_failed_worker.as_deref(), Some("w3"));
     }
 
     #[test]

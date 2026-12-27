@@ -5,6 +5,7 @@
 
 use crate::backend::{
     BackendError, CreateOutcome, SignalStore, SnapshotStore, TaskClaimStore, TaskResultStore,
+    WorkflowFilter, WorkflowPage, paginate_workflow_summaries, summary_from_snapshot,
 };
 use chrono::{Duration, Utc};
 use glirulus_core::snapshot::{
@@ -64,6 +65,77 @@ impl InMemoryBackend {
 // ---------------------------------------------------------------------------
 // SnapshotStore
 // ---------------------------------------------------------------------------
+
+impl InMemoryBackend {
+    /// Delete terminal (`Completed`, `Failed`, `Cancelled`) workflows whose
+    /// `updated_at` timestamp is strictly older than `older_than`, up to
+    /// `batch_limit` instances per call.
+    ///
+    /// Active (`InProgress`, `Paused`) workflows are never pruned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Backend`] if an internal lock is poisoned.
+    pub async fn prune_terminal_workflows(
+        &self,
+        older_than: chrono::DateTime<Utc>,
+        batch_limit: usize,
+    ) -> Result<u64, BackendError> {
+        if batch_limit == 0 {
+            return Ok(0);
+        }
+        let cutoff_secs = u64::try_from(older_than.timestamp().max(0)).unwrap_or(0);
+        let victims: Vec<String> = {
+            let snapshots = self.snapshots.read().map_err(Self::lock_error)?;
+            let mut candidates: Vec<(u64, String)> = snapshots
+                .iter()
+                .filter(|(_, snap)| snap.state.is_terminal() && snap.updated_at < cutoff_secs)
+                .map(|(id, snap)| (snap.updated_at, id.to_string()))
+                .collect();
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            candidates
+                .into_iter()
+                .take(batch_limit)
+                .map(|(_, id)| id)
+                .collect()
+        };
+        let mut deleted: u64 = 0;
+        for id in victims {
+            if self.delete_snapshot(&id).await.is_ok() {
+                deleted = deleted.saturating_add(1);
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// No-op on [`InMemoryBackend`] because only the latest snapshot is retained.
+    ///
+    /// # Errors
+    ///
+    /// Never fails on [`InMemoryBackend`].
+    #[allow(clippy::unused_async)]
+    pub async fn compact_snapshot_history(
+        &self,
+        _keep_latest_n: usize,
+        _batch_limit: usize,
+    ) -> Result<u64, BackendError> {
+        Ok(0)
+    }
+
+    /// No-op on [`InMemoryBackend`] because consumed events are immediately popped.
+    ///
+    /// # Errors
+    ///
+    /// Never fails on [`InMemoryBackend`].
+    #[allow(clippy::unused_async)]
+    pub async fn prune_consumed_events(
+        &self,
+        _older_than: chrono::DateTime<Utc>,
+        _batch_limit: usize,
+    ) -> Result<u64, BackendError> {
+        Ok(0)
+    }
+}
 
 impl SnapshotStore for InMemoryBackend {
     async fn save_snapshot(&self, snapshot: &mut WorkflowSnapshot) -> Result<(), BackendError> {
@@ -145,6 +217,12 @@ impl SnapshotStore for InMemoryBackend {
     async fn list_snapshots(&self) -> Result<Vec<String>, BackendError> {
         let snapshots = self.snapshots.read().map_err(Self::lock_error)?;
         Ok(snapshots.keys().map(|k| k.to_string()).collect())
+    }
+
+    async fn list_workflows(&self, filter: WorkflowFilter) -> Result<WorkflowPage, BackendError> {
+        let snapshots = self.snapshots.read().map_err(Self::lock_error)?;
+        let summaries = snapshots.values().map(summary_from_snapshot);
+        paginate_workflow_summaries(summaries, &filter)
     }
 
     async fn save_snapshot_fenced(
@@ -2560,6 +2638,74 @@ mod tests {
             .load_task_result("wf-1", &glirulus_core::TaskId::from("task-1"))
             .await;
         assert!(matches!(result, Err(BackendError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn test_list_workflows_pagination_and_pruning() {
+        let backend = InMemoryBackend::new();
+        let h1 = glirulus_core::DefinitionHash::from("def-1");
+        let h2 = glirulus_core::DefinitionHash::from("def-2");
+
+        for i in 0..5u64 {
+            let mut snap = WorkflowSnapshot::new(&format!("wf-{i}"), if i < 3 { h1 } else { h2 });
+            snap.updated_at = 1_000 + i;
+            if i < 3 {
+                snap.mark_completed(bytes::Bytes::from_static(b"ok"));
+                snap.updated_at = 1_000 + i;
+            }
+            backend.save_snapshot(&mut snap).await.unwrap();
+        }
+
+        // Paginate across all 5 workflows with page size 2
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = backend
+                .list_workflows(WorkflowFilter {
+                    limit: 2,
+                    cursor: cursor.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            seen.extend(page.items.into_iter().map(|s| s.instance_id));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, vec!["wf-4", "wf-3", "wf-2", "wf-1", "wf-0"]);
+
+        // Filter by status & definition_hash
+        let completed_h1 = backend
+            .list_workflows(WorkflowFilter {
+                status: Some(glirulus_core::snapshot::SnapshotStatus::Completed),
+                definition_hash: Some(h1),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(completed_h1.items.len(), 3);
+        assert!(completed_h1.next_cursor.is_none());
+
+        // Prune terminal workflows older than 1002 with batch_limit 1 (oldest first)
+        let cutoff = chrono::DateTime::from_timestamp(1_002, 0).unwrap();
+        assert_eq!(
+            backend.prune_terminal_workflows(cutoff, 1).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            backend.prune_terminal_workflows(cutoff, 10).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            backend.prune_terminal_workflows(cutoff, 10).await.unwrap(),
+            0
+        );
+        // Active workflows wf-3, wf-4 and newer terminal wf-2 remain untouched
+        let remaining = backend.list_snapshots().await.unwrap();
+        assert_eq!(remaining.len(), 3);
     }
 
     #[tokio::test]

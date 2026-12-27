@@ -52,8 +52,10 @@ mod lifecycle;
 pub mod validation;
 
 pub use backend::{
-    BackendError, CreateOutcome, PersistentBackend, SignalStore, SnapshotStore, TaskClaimStore,
-    TaskResultStore, TaskWakeupHint,
+    BackendError, CreateOutcome, DEFAULT_WORKFLOW_LIST_LIMIT, MAX_WORKFLOW_LIST_LIMIT,
+    PersistentBackend, SignalStore, SnapshotStore, TaskClaimStore, TaskResultStore, TaskWakeupHint,
+    WorkflowFilter, WorkflowPage, WorkflowSummary, decode_workflow_cursor, encode_workflow_cursor,
+    paginate_workflow_summaries, summary_from_snapshot,
 };
 pub use glirulus_core::task_claim::FencedTaskClaim;
 pub use in_memory::InMemoryBackend;
