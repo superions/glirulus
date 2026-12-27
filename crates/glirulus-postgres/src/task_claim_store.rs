@@ -10,7 +10,7 @@
 use chrono::{Duration, Utc};
 use glirulus_core::codec;
 use glirulus_core::snapshot::{ExecutionPosition, WorkflowSnapshot, WorkflowSnapshotState};
-use glirulus_core::task_claim::{AvailableTask, TaskClaim};
+use glirulus_core::task_claim::{AvailableTask, FencedTaskClaim, TaskClaim};
 use glirulus_persistence::{BackendError, SnapshotStore, TaskClaimStore};
 use sqlx::Row;
 
@@ -57,36 +57,44 @@ where
         worker_id: &str,
         ttl: Option<Duration>,
     ) -> Result<Option<TaskClaim>, BackendError> {
+        Ok(self
+            .claim_task_fenced(instance_id, task_id, worker_id, ttl)
+            .await?
+            .map(|f| f.claim))
+    }
+
+    #[tracing::instrument(
+        name = "db.claim_task_fenced",
+        skip(self),
+        fields(db.system = "postgresql"),
+        err(level = tracing::Level::ERROR),
+    )]
+    async fn claim_task_fenced(
+        &self,
+        instance_id: &str,
+        task_id: &glirulus_core::TaskId,
+        worker_id: &str,
+        ttl: Option<Duration>,
+    ) -> Result<Option<FencedTaskClaim>, BackendError> {
         glirulus_core::validate_instance_id(instance_id)
             .map_err(|e| BackendError::Backend(e.to_string()))?;
         glirulus_core::validation::validate_worker_id(worker_id).map_err(BackendError::Backend)?;
         let expires_at = ttl.and_then(|d| Utc::now().checked_add_signed(d));
 
-        // One round-trip: the conditional INSERT and the
-        // `snapshot_exists` probe share a single statement so a
-        // concurrent insert/delete can't interleave between them. A
-        // missing snapshot is reported as `NotFound` (almost always a
-        // stale caller); the other no-update reasons — non-InProgress,
-        // task advanced, lost advisory lock, slot held and unexpired —
-        // collapse to `Ok(None)` for the caller to retry.
-        //
-        // Epoch fields use `FLOOR(EXTRACT(EPOCH ...))::BIGINT`: a bare
-        // cast to BIGINT rounds, so a `.5+` fractional second would
-        // return an epoch one ahead of the stored timestamp and break
-        // round-trips against `chrono::DateTime::timestamp()` (floor).
         let query = "
             WITH probe AS (
                 SELECT instance_id, current_task_id, status
                 FROM sayiir_workflow_snapshots
                 WHERE instance_id = $1
+                FOR SHARE
             ),
             lock AS (
                 SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 1196181842)) AS got
             ),
             upsert AS (
                 INSERT INTO sayiir_workflow_claims
-                    (instance_id, task_id, worker_id, expires_at)
-                SELECT probe.instance_id, probe.current_task_id, $3, $4
+                    (instance_id, task_id, worker_id, expires_at, generation)
+                SELECT probe.instance_id, probe.current_task_id, $3, $4, 1
                 FROM probe, lock
                 WHERE lock.got
                   AND probe.status = 'InProgress'
@@ -96,46 +104,29 @@ where
                       WHERE c.instance_id = probe.instance_id
                         AND (c.expires_at IS NULL OR c.expires_at > now())
                   )
-                  -- Re-execution race protection lives in the
-                  -- worker''s validate_task_preconditions path, not
-                  -- here: gating claim_task on a completed row in
-                  -- workflow_tasks would permanently lock out
-                  -- recovery when a worker dies BETWEEN
-                  -- save_task_result (which writes the workflow_tasks
-                  -- row) and save_snapshot (which advances
-                  -- current_task_id). After that partial-completion,
-                  -- every subsequent claim_task would reject and the
-                  -- workflow would stall forever. The sleeping-giants
-                  -- storm hits exactly this pattern under load.
-                -- Gate ON CONFLICT DO UPDATE on the existing claim
-                -- being expired. Without this, two transactions that
-                -- both pass the SELECT-side NOT EXISTS check (e.g.
-                -- because the prior claim's row just got deleted by
-                -- release, or because both see the same expired row)
-                -- can both INSERT, and ON CONFLICT silently picks the
-                -- last writer — leaving the earlier worker thinking
-                -- it owns a claim that the row actually attributes
-                -- to a different worker. The WHERE here turns the
-                -- upsert into 'steal expired only'; concurrent
-                -- inserts on a still-live claim now produce zero
-                -- upsert rows for the loser (caller sees Ok(None)
-                -- and retries), instead of misreporting success.
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sayiir_workflow_signals sig
+                      WHERE sig.instance_id = probe.instance_id
+                        AND sig.kind IN ('cancel', 'pause')
+                  )
                 ON CONFLICT (instance_id) DO UPDATE
                     SET task_id    = EXCLUDED.task_id,
                         worker_id  = EXCLUDED.worker_id,
                         claimed_at = now(),
-                        expires_at = EXCLUDED.expires_at
+                        expires_at = EXCLUDED.expires_at,
+                        generation = sayiir_workflow_claims.generation + 1
                     WHERE sayiir_workflow_claims.expires_at IS NOT NULL
                       AND sayiir_workflow_claims.expires_at <= now()
                 RETURNING
                     FLOOR(EXTRACT(EPOCH FROM claimed_at))::BIGINT AS claimed_epoch,
-                    FLOOR(EXTRACT(EPOCH FROM expires_at))::BIGINT AS expires_epoch
+                    FLOOR(EXTRACT(EPOCH FROM expires_at))::BIGINT AS expires_epoch,
+                    generation
             )
-            SELECT claimed_epoch, expires_epoch, TRUE AS snapshot_exists
+            SELECT claimed_epoch, expires_epoch, generation, TRUE AS snapshot_exists
             FROM upsert
             UNION ALL
             SELECT
-                NULL::bigint, NULL::bigint,
+                NULL::bigint, NULL::bigint, NULL::bigint,
                 EXISTS (SELECT 1 FROM probe)
             WHERE NOT EXISTS (SELECT 1 FROM upsert)
         ";
@@ -152,15 +143,22 @@ where
             .try_get::<Option<i64>, _>("claimed_epoch")
             .map_err(PgError)?
         {
-            return Ok(Some(TaskClaim {
-                instance_id: std::sync::Arc::from(instance_id),
-                task_id: *task_id,
-                worker_id: worker_id.to_string(),
-                claimed_at: claimed_epoch.cast_unsigned(),
-                expires_at: row
-                    .try_get::<Option<i64>, _>("expires_epoch")
-                    .map_err(PgError)?
-                    .map(i64::cast_unsigned),
+            let generation: i64 = row
+                .try_get::<Option<i64>, _>("generation")
+                .map_err(PgError)?
+                .unwrap_or(1);
+            return Ok(Some(FencedTaskClaim {
+                claim: TaskClaim {
+                    instance_id: std::sync::Arc::from(instance_id),
+                    task_id: *task_id,
+                    worker_id: worker_id.to_string(),
+                    claimed_at: claimed_epoch.max(0).cast_unsigned(),
+                    expires_at: row
+                        .try_get::<Option<i64>, _>("expires_epoch")
+                        .map_err(PgError)?
+                        .map(|e| e.max(0).cast_unsigned()),
+                },
+                generation,
             }));
         }
 
@@ -239,40 +237,30 @@ where
         worker_id: &str,
         additional_duration: Duration,
     ) -> Result<(), BackendError> {
-        // Heartbeat. A no-TTL claim is eternal-until-released; mirror
-        // the in-memory backend by silently no-op'ing the extension in
-        // that case (no `COALESCE` — that would *introduce* a TTL).
-        // When the row exists with our worker AND our task_id but
-        // `expires_at IS NULL`, the UPDATE returns 0 rows and the
-        // probe returns (worker=self, task=task_id) — recognised by
-        // `disambiguate_writeback` as the legitimate no-TTL no-op.
-        //
-        // The UPDATE matches on (instance_id, worker_id, task_id) so a
-        // stale heartbeat for a different task is a structural miss.
-        // The probe returns the LIVE row's worker_id AND task_id (no
-        // column-side filtering); `disambiguate_writeback` verifies
-        // BOTH match in Rust before treating self-ownership as success,
-        // keeping the task-scoped contract out of the SQL where a
-        // future refactor could silently drop it.
+        // Set absolute deadline `now() + ttl` (never additive `expires_at + ttl`)
+        // and require `expires_at > now()` so an already-expired lease cannot be
+        // silently revived after another worker may have observed it expired.
         let row = sqlx::query(
             "WITH upd AS (
                  UPDATE sayiir_workflow_claims
-                 SET expires_at = expires_at + $3
+                 SET expires_at = now() + $3
                  WHERE instance_id = $1
                    AND worker_id = $2
                    AND task_id = $4
                    AND expires_at IS NOT NULL
+                   AND expires_at > now()
                  RETURNING 1
              ),
              probe AS (
-                 SELECT worker_id, task_id
+                 SELECT worker_id, task_id, expires_at IS NULL AS no_ttl
                  FROM sayiir_workflow_claims
                  WHERE instance_id = $1 AND NOT EXISTS (SELECT 1 FROM upd)
              )
              SELECT
                  EXISTS (SELECT 1 FROM upd) AS done,
                  (SELECT worker_id FROM probe) AS owner,
-                 (SELECT task_id   FROM probe) AS current_task_id",
+                 (SELECT task_id   FROM probe) AS current_task_id,
+                 (SELECT no_ttl    FROM probe) AS no_ttl",
         )
         .bind(instance_id)
         .bind(worker_id)
@@ -282,7 +270,21 @@ where
         .await
         .map_err(PgError)?;
 
-        disambiguate_writeback(&row, instance_id, task_id, worker_id)
+        if row.try_get::<bool, _>("done").map_err(PgError)? {
+            return Ok(());
+        }
+        let owner: Option<String> = row.try_get("owner").map_err(PgError)?;
+        let current: Option<Vec<u8>> = row.try_get("current_task_id").map_err(PgError)?;
+        let no_ttl: Option<bool> = row.try_get("no_ttl").map_err(PgError)?;
+        if owner.as_deref() == Some(worker_id)
+            && current.as_deref() == Some(task_id.as_bytes().as_slice())
+            && no_ttl == Some(true)
+        {
+            return Ok(());
+        }
+        Err(BackendError::ClaimLost(format!(
+            "claim expired or owned by another worker for {instance_id}:{task_id} (owner: {owner:?})"
+        )))
     }
 
     #[tracing::instrument(
@@ -300,63 +302,77 @@ where
         worker_tags: &[String],
     ) -> Result<Vec<AvailableTask>, BackendError> {
         self.advance_ready_signal_waits(limit).await?;
-        // Expired claims are picked up implicitly via the eligibility
-        // predicate's `c.expires_at > now()` check — no explicit
-        // garbage-collect needed here.
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
 
         let aging_secs = (aging_interval.num_milliseconds() as f64 / 1000.0).max(1.0);
+        let candidate_limit = i64::try_from(limit.saturating_mul(4).max(16)).unwrap_or(i64::MAX);
         let worker_tags_vec: Vec<&str> = worker_tags.iter().map(String::as_str).collect();
         let tag_filter = if worker_tags.is_empty() {
             ""
         } else {
-            "AND s.task_tags <@ $4"
+            "AND s.task_tags <@ $3"
         };
 
-        // `FOR UPDATE OF s SKIP LOCKED` keeps statement-scope dedup —
-        // two pollers running simultaneously skip each other's rows
-        // instead of returning the full set in duplicate. The actual
-        // claim race is resolved by the conditional UPDATE in
-        // `claim_task` plus its advisory lock.
-        //
-        // The inner subquery filters, sorts and locks snapshots without
-        // pulling the 1 KB history blob through the sort. JOINing
-        // history outside the LIMIT means only `$limit` blob rows are
-        // ever materialised — at 200k InProgress rows this drops
-        // EXPLAIN ANALYZE from ~615ms / 214 MB temp-file spill down to
-        // ~190ms / 11 MB on the bench fixture. The order-by expression
-        // is non-SARGable either way, but sorting narrow rows
-        // (instance_id + i32 + nullable text) keeps the spill (if any)
-        // small enough to stay inside work_mem on a reasonably tuned
-        // PG. `FOR UPDATE OF s SKIP LOCKED` stays scoped to the
-        // snapshot row; the outer history join is a non-locking read.
+        // Sayiir #152 two-arm index-ordered candidate selection:
+        // - Arm 1 scans `idx_snapshots_inprogress (task_priority, updated_at)`
+        //   for highest-priority ready work.
+        // - Arm 2 scans `idx_snapshots_dispatch_oldest (updated_at, instance_id)`
+        //   so aging prevents starvation without a full-table expression sort.
+        // The bounded union is then locked with `FOR UPDATE OF s SKIP LOCKED`
+        // and scored with exact priority+aging in Rust.
         let query = format!(
-            "SELECT r.instance_id, h.data, r.trace_parent
-             FROM (
-                 SELECT s.instance_id, s.history_version, s.trace_parent
+            "WITH candidates AS (
+                 (
+                     SELECT s.instance_id
+                     FROM sayiir_workflow_snapshots s
+                     WHERE s.status = 'InProgress'
+                       AND ($2::bytea[] IS NULL OR s.definition_hash = ANY($2))
+                       AND (
+                           s.position_kind = 'AtTask'
+                           OR (s.position_kind = 'AtDelay'
+                               AND s.delay_wake_at IS NOT NULL
+                               AND s.delay_wake_at <= now())
+                       )
+                       AND {ELIGIBILITY_PREDICATE}
+                       {tag_filter}
+                     ORDER BY s.task_priority ASC, s.updated_at ASC
+                     LIMIT $1
+                 )
+                 UNION
+                 (
+                     SELECT s.instance_id
+                     FROM sayiir_workflow_snapshots s
+                     WHERE s.status = 'InProgress'
+                       AND ($2::bytea[] IS NULL OR s.definition_hash = ANY($2))
+                       AND (
+                           s.position_kind = 'AtTask'
+                           OR (s.position_kind = 'AtDelay'
+                               AND s.delay_wake_at IS NOT NULL
+                               AND s.delay_wake_at <= now())
+                       )
+                       AND {ELIGIBILITY_PREDICATE}
+                       {tag_filter}
+                     ORDER BY s.updated_at ASC, s.instance_id ASC
+                     LIMIT $1
+                 )
+             ),
+             locked AS (
+                 SELECT s.instance_id, s.history_version, s.trace_parent, s.task_priority, s.updated_at
                  FROM sayiir_workflow_snapshots s
+                 JOIN candidates c ON c.instance_id = s.instance_id
                  WHERE s.status = 'InProgress'
-                   AND ($3::bytea[] IS NULL OR s.definition_hash = ANY($3))
-                   AND (
-                       s.position_kind = 'AtTask'
-                       OR (s.position_kind = 'AtDelay'
-                           AND s.delay_wake_at IS NOT NULL
-                           AND s.delay_wake_at <= now())
-                   )
-                   AND {ELIGIBILITY_PREDICATE}
-                   {tag_filter}
-                 ORDER BY
-                   (s.task_priority - EXTRACT(EPOCH FROM (now() - s.updated_at)) / $2) ASC,
-                   s.updated_at ASC
-                 LIMIT $1
                  FOR UPDATE OF s SKIP LOCKED
-             ) r
+             )
+             SELECT l.instance_id, h.data, l.trace_parent, l.task_priority, l.updated_at
+             FROM locked l
              JOIN sayiir_workflow_snapshot_history h
-               ON h.instance_id = r.instance_id AND h.version = r.history_version"
+               ON h.instance_id = l.instance_id AND h.version = l.history_version"
         );
 
         let mut q = sqlx::query(sqlx::AssertSqlSafe(query))
-            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-            .bind(aging_secs)
+            .bind(candidate_limit)
             .bind(
                 self.eligible_definitions
                     .read()
@@ -368,33 +384,33 @@ where
         }
         let rows = q.fetch_all(&self.pool).await.map_err(PgError)?;
 
-        // Decode-then-hydrate: outputs no longer live in the snapshot
-        // blob, so batch-fetch them from `sayiir_workflow_tasks` once for
-        // every candidate before the match loop touches `completed_tasks`.
-        let mut decoded: Vec<WorkflowSnapshot> = Vec::with_capacity(rows.len());
+        let mut decoded: Vec<(WorkflowSnapshot, i16, chrono::DateTime<Utc>)> =
+            Vec::with_capacity(rows.len());
         for row in &rows {
             let raw: &[u8] = row.try_get("data").map_err(PgError)?;
             let mut snapshot = self.decode(raw)?;
             snapshot.trace_parent = row.try_get("trace_parent").map_err(PgError)?;
-            decoded.push(snapshot);
+            let priority: i16 = row.try_get("task_priority").map_err(PgError)?;
+            let updated_at: chrono::DateTime<Utc> = row.try_get("updated_at").map_err(PgError)?;
+            decoded.push((snapshot, priority, updated_at));
         }
-        let instance_id_strs: Vec<&str> = decoded.iter().map(|s| s.instance_id.as_ref()).collect();
+        let instance_id_strs: Vec<&str> = decoded
+            .iter()
+            .map(|(s, _, _)| s.instance_id.as_ref())
+            .collect();
         let mut outputs_by_instance =
             crate::history::fetch_task_outputs_batched(&self.pool, &instance_id_strs).await?;
-        for snapshot in &mut decoded {
+        for (snapshot, _, _) in &mut decoded {
             if let Some(outputs) = outputs_by_instance.remove(snapshot.instance_id.as_ref()) {
                 snapshot.hydrate_task_outputs(outputs);
             }
         }
 
-        let mut available: Vec<(bool, AvailableTask)> = Vec::with_capacity(decoded.len());
-        for mut snapshot in decoded {
-            // Examine state, possibly advance position, extract the
-            // task_id we want to dispatch. All field captures from the
-            // match pattern are `Copy` so the borrow on `snapshot.state`
-            // is released before the move into build_available_task.
+        let now = Utc::now();
+        let mut available: Vec<(bool, f64, chrono::DateTime<Utc>, AvailableTask)> =
+            Vec::with_capacity(decoded.len());
+        for (mut snapshot, priority, updated_at) in decoded {
             let task_id_to_dispatch: glirulus_core::TaskId = match &snapshot.state {
-                // Delay: if expired, advance past it
                 WorkflowSnapshotState::InProgress {
                     position:
                         ExecutionPosition::AtDelay {
@@ -404,7 +420,7 @@ where
                             ..
                         },
                     ..
-                } if Utc::now() >= *wake_at => {
+                } if now >= *wake_at => {
                     let next_id_opt = *next_task_id;
                     let delay_id_owned = *delay_id;
                     if let Some(next_id) = next_id_opt {
@@ -412,7 +428,6 @@ where
                         self.save_snapshot(&mut snapshot).await?;
                         next_id
                     } else {
-                        // Delay is the last node — complete the workflow.
                         let output = snapshot
                             .get_task_result_bytes(&delay_id_owned)
                             .unwrap_or_default();
@@ -427,11 +442,9 @@ where
                     ..
                 } => {
                     let task_id_copy = *task_id;
-                    // A retained result still needs claimed continuation after a
-                    // crash between task checkpoint and workflow completion.
                     if !completed_tasks.contains_key(task_id)
                         && let Some(rs) = snapshot.task_retries.get(&task_id_copy)
-                        && Utc::now() < rs.next_retry_at
+                        && now < rs.next_retry_at
                     {
                         continue;
                     }
@@ -441,18 +454,21 @@ where
             };
 
             let bias = snapshot.has_failed_on_worker(&task_id_to_dispatch, worker_id);
+            let age_secs = (now - updated_at).num_milliseconds().max(0) as f64 / 1000.0;
+            let effective_priority = f64::from(priority) - age_secs / aging_secs;
             if let Some(task) = build_available_task(snapshot, task_id_to_dispatch) {
-                available.push((bias, task));
-            }
-
-            if available.len() >= limit {
-                break;
+                available.push((bias, effective_priority, updated_at, task));
             }
         }
 
-        available.sort_by_key(|(bias, _)| *bias);
+        available.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        available.truncate(limit);
         tracing::debug!(count = available.len(), "available tasks found");
-        Ok(available.into_iter().map(|(_, task)| task).collect())
+        Ok(available.into_iter().map(|(_, _, _, task)| task).collect())
     }
 
     async fn wait_for_wakeup(

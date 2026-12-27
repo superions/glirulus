@@ -794,11 +794,15 @@ async fn extend_task_claim() {
         .unwrap();
 
     assert_eq!(claim_owner.as_deref(), Some("worker-1"));
+    let now_secs = chrono::Utc::now().timestamp().cast_unsigned();
     let new_expiry_secs = claim_expires_at.unwrap().timestamp().cast_unsigned();
-    assert_eq!(
-        new_expiry_secs,
-        original_expiry_secs + 300,
-        "extend should move expires_at forward by exactly 300s"
+    assert!(
+        new_expiry_secs > original_expiry_secs,
+        "extend should move expires_at forward beyond initial 10s TTL"
+    );
+    assert!(
+        new_expiry_secs <= now_secs + 302,
+        "extend must set now() + ttl rather than additive expires_at + ttl"
     );
 }
 
@@ -825,7 +829,7 @@ async fn extend_task_claim_wrong_worker() {
             Duration::seconds(300),
         )
         .await;
-    assert!(matches!(result, Err(BackendError::Backend(_))));
+    assert!(matches!(result, Err(BackendError::ClaimLost(_))));
 }
 
 #[tokio::test]
@@ -1826,5 +1830,110 @@ async fn correlated_event_replay_handles_nullable_accepted_at_without_panic() {
     assert!(
         res.is_err(),
         "NULL accepted_at must return a clean conflict error rather than panicking"
+    );
+}
+
+#[tokio::test]
+async fn migration_011_and_fenced_claim_rejects_stalled_worker() {
+    let (_c, backend, pool) = setup_with_pool(DEFAULT_PG_VERSION).await;
+    let task_id = glirulus_core::TaskId::from("step1");
+    seed_snapshot_at_task(&backend, "wf-fence", &task_id).await;
+
+    // Verify migration 011 column types (BIGINT) & generation column.
+    let history_type: String = sqlx::query_scalar(
+        "SELECT data_type FROM information_schema.columns
+         WHERE table_name = 'sayiir_workflow_snapshots' AND column_name = 'history_version'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(history_type, "bigint");
+
+    let version_type: String = sqlx::query_scalar(
+        "SELECT data_type FROM information_schema.columns
+         WHERE table_name = 'sayiir_workflow_snapshot_history' AND column_name = 'version'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(version_type, "bigint");
+
+    // Worker 1 claims with short TTL, generation = 1.
+    let claim1 = backend
+        .claim_task_fenced(
+            "wf-fence",
+            &task_id,
+            "worker-1",
+            Some(Duration::milliseconds(50)),
+        )
+        .await
+        .unwrap()
+        .expect("worker-1 should claim");
+    assert_eq!(claim1.generation, 1);
+
+    // Wait for lease to expire.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // Worker 1 trying to extend an expired claim must get ClaimLost.
+    let ext_err = backend
+        .extend_task_claim("wf-fence", &task_id, "worker-1", Duration::seconds(60))
+        .await
+        .unwrap_err();
+    assert!(
+        ext_err.is_claim_lost(),
+        "expected ClaimLost, got {ext_err:?}"
+    );
+
+    // Worker 2 steals the expired claim -> generation increments to 2.
+    let claim2 = backend
+        .claim_task_fenced(
+            "wf-fence",
+            &task_id,
+            "worker-2",
+            Some(Duration::seconds(60)),
+        )
+        .await
+        .unwrap()
+        .expect("worker-2 should steal expired claim");
+    assert_eq!(claim2.generation, 2);
+
+    // Stalled worker 1 fails save_snapshot_fenced & save_task_result_fenced with ClaimLost.
+    let mut stale_snap = backend.load_snapshot("wf-fence").await.unwrap();
+    stale_snap.mark_completed(Bytes::from_static(br#"stale"#));
+    let snap_err = backend
+        .save_snapshot_fenced(&mut stale_snap, &claim1)
+        .await
+        .unwrap_err();
+    assert!(
+        snap_err.is_claim_lost(),
+        "expected ClaimLost, got {snap_err:?}"
+    );
+
+    let res_err = backend
+        .save_task_result_fenced(
+            "wf-fence",
+            &task_id,
+            Bytes::from_static(br#"stale"#),
+            &claim1,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        res_err.is_claim_lost(),
+        "expected ClaimLost, got {res_err:?}"
+    );
+
+    // Worker 2 succeeds with claim2.
+    let mut fresh_snap = backend.load_snapshot("wf-fence").await.unwrap();
+    fresh_snap.mark_completed(Bytes::from_static(br#"winner"#));
+    backend
+        .save_snapshot_fenced(&mut fresh_snap, &claim2)
+        .await
+        .unwrap();
+
+    let final_snap = backend.load_snapshot("wf-fence").await.unwrap();
+    assert_eq!(
+        final_snap.final_output_bytes().as_deref(),
+        Some(br#"winner"#.as_slice())
     );
 }

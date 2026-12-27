@@ -108,12 +108,31 @@ impl<C, M> WorkflowContext<C, M> {
 
 use std::cell::RefCell;
 
+#[cfg(feature = "tokio")]
+pub use tokio_util::sync::CancellationToken;
+
+/// Runtime-supplied per-attempt metadata exposed via task-local accessors
+/// without adding breaking fields to [`TaskExecutionContext`].
+#[derive(Clone, Debug, Default)]
+pub struct TaskExecutionMeta {
+    /// Cooperative cancellation token triggered on heartbeat cancel probes or lease loss.
+    #[cfg(feature = "tokio")]
+    pub cancellation_token: Option<CancellationToken>,
+    /// 1-indexed current execution attempt (`1` on first try, `2` on first retry, ...).
+    pub attempt: Option<u32>,
+    /// Maximum total attempts (`1 + retry_policy.max_retries`).
+    pub max_attempts: Option<u32>,
+    /// Monotonic fencing generation assigned to the active task claim.
+    pub fencing_token: Option<i64>,
+}
+
 std::thread_local! {
     /// Thread-local fallback for `TaskExecutionContext`.
     ///
     /// Used by sync executor paths (Python GIL, Node.js main thread) where
     /// tokio task-locals are not available.
     static THREAD_LOCAL_TASK_CTX: RefCell<Option<TaskExecutionContext>> = const { RefCell::new(None) };
+    static THREAD_LOCAL_TASK_META: RefCell<Option<TaskExecutionMeta>> = const { RefCell::new(None) };
 }
 
 /// Set the task execution context in thread-local storage for the duration
@@ -130,46 +149,122 @@ pub fn with_thread_local_task_context<R>(ctx: TaskExecutionContext, f: impl FnOn
     })
 }
 
+/// Set both task execution context and runtime metadata in thread-local storage.
+pub fn with_thread_local_task_context_and_meta<R>(
+    ctx: TaskExecutionContext,
+    meta: TaskExecutionMeta,
+    f: impl FnOnce() -> R,
+) -> R {
+    THREAD_LOCAL_TASK_META.with(|mcell| {
+        let prev_meta = mcell.borrow_mut().replace(meta);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_thread_local_task_context(ctx, f)
+        }));
+        *mcell.borrow_mut() = prev_meta;
+        match result {
+            Ok(r) => r,
+            Err(e) => std::panic::resume_unwind(e),
+        }
+    })
+}
+
 /// Get the task execution context from thread-local storage.
 #[must_use]
 pub fn get_thread_local_task_context() -> Option<TaskExecutionContext> {
     THREAD_LOCAL_TASK_CTX.with(|cell| cell.borrow().clone())
 }
 
-// ── Task-local context storage (requires tokio) ─────────────────────────
+/// Get the task execution metadata from thread-local storage.
+#[must_use]
+pub fn get_thread_local_task_meta() -> Option<TaskExecutionMeta> {
+    THREAD_LOCAL_TASK_META.with(|cell| cell.borrow().clone())
+}
 
 #[cfg(feature = "tokio")]
 mod task_local_ctx {
-    use super::TaskExecutionContext;
+    use super::{
+        CancellationToken, TaskExecutionContext, TaskExecutionMeta, get_thread_local_task_context,
+        get_thread_local_task_meta,
+    };
 
     tokio::task_local! {
-        /// Task-local storage for task execution context.
         static TASK_EXEC_CTX: Option<TaskExecutionContext>;
+        static TASK_EXEC_META: Option<TaskExecutionMeta>;
     }
 
-    /// Set the task execution context in task-local storage and execute the future.
-    pub async fn with_task_context<F: std::future::Future>(
+    /// Run an async future with [`TaskExecutionContext`] set in tokio task-local storage.
+    pub async fn with_task_context<F, R>(ctx: TaskExecutionContext, f: F) -> R
+    where
+        F: std::future::Future<Output = R>,
+    {
+        TASK_EXEC_CTX.scope(Some(ctx), f).await
+    }
+
+    /// Run an async future with both [`TaskExecutionContext`] and [`TaskExecutionMeta`]
+    /// set in tokio task-local storage.
+    pub async fn with_task_context_and_meta<F, R>(
         ctx: TaskExecutionContext,
-        fut: F,
-    ) -> F::Output {
-        TASK_EXEC_CTX.scope(Some(ctx), fut).await
+        meta: TaskExecutionMeta,
+        f: F,
+    ) -> R
+    where
+        F: std::future::Future<Output = R>,
+    {
+        TASK_EXEC_CTX
+            .scope(Some(ctx), TASK_EXEC_META.scope(Some(meta), f))
+            .await
     }
 
-    /// Get the task execution context from task-local storage.
+    /// Get the task execution context for the currently running task.
     ///
-    /// Tries the tokio task-local first, then falls back to the thread-local.
+    /// Checks tokio task-local first, then falls back to the thread-local.
     #[must_use]
     pub fn get_task_context() -> Option<TaskExecutionContext> {
         TASK_EXEC_CTX
-            .try_with(std::clone::Clone::clone)
+            .try_with(Clone::clone)
             .ok()
             .flatten()
-            .or_else(super::get_thread_local_task_context)
+            .or_else(get_thread_local_task_context)
+    }
+
+    fn current_meta() -> Option<TaskExecutionMeta> {
+        TASK_EXEC_META
+            .try_with(Clone::clone)
+            .ok()
+            .flatten()
+            .or_else(get_thread_local_task_meta)
+    }
+
+    /// Cooperative cancellation token for the currently executing task, if any.
+    #[must_use]
+    pub fn current_cancellation_token() -> Option<CancellationToken> {
+        current_meta().and_then(|m| m.cancellation_token)
+    }
+
+    /// 1-indexed execution attempt number for the currently executing task, if any.
+    #[must_use]
+    pub fn current_attempt() -> Option<u32> {
+        current_meta().and_then(|m| m.attempt)
+    }
+
+    /// Maximum configured attempts (`1 + max_retries`) for the currently executing task, if any.
+    #[must_use]
+    pub fn current_max_attempts() -> Option<u32> {
+        current_meta().and_then(|m| m.max_attempts)
+    }
+
+    /// Monotonic claim fencing generation for the currently executing task, if any.
+    #[must_use]
+    pub fn current_fencing_token() -> Option<i64> {
+        current_meta().and_then(|m| m.fencing_token)
     }
 }
 
 #[cfg(feature = "tokio")]
-pub use task_local_ctx::{get_task_context, with_task_context};
+pub use task_local_ctx::{
+    current_attempt, current_cancellation_token, current_fencing_token, current_max_attempts,
+    get_task_context, with_task_context, with_task_context_and_meta,
+};
 
 /// Get the task execution context (non-tokio fallback).
 ///
@@ -178,6 +273,27 @@ pub use task_local_ctx::{get_task_context, with_task_context};
 #[must_use]
 pub fn get_task_context() -> Option<TaskExecutionContext> {
     get_thread_local_task_context()
+}
+
+/// 1-indexed execution attempt number for the currently executing task, if any.
+#[cfg(not(feature = "tokio"))]
+#[must_use]
+pub fn current_attempt() -> Option<u32> {
+    get_thread_local_task_meta().and_then(|m| m.attempt)
+}
+
+/// Maximum configured attempts for the currently executing task, if any.
+#[cfg(not(feature = "tokio"))]
+#[must_use]
+pub fn current_max_attempts() -> Option<u32> {
+    get_thread_local_task_meta().and_then(|m| m.max_attempts)
+}
+
+/// Monotonic claim fencing generation for the currently executing task, if any.
+#[cfg(not(feature = "tokio"))]
+#[must_use]
+pub fn current_fencing_token() -> Option<i64> {
+    get_thread_local_task_meta().and_then(|m| m.fencing_token)
 }
 
 /// Macro to access the task execution context from within a task.

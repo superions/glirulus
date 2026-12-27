@@ -38,10 +38,10 @@ impl TaskClaim {
     ) -> Self {
         let instance_id: Arc<str> = Arc::from(instance_id);
         let now = Utc::now();
-        let claimed_at = now.timestamp() as u64;
+        let claimed_at = now.timestamp().max(0).cast_unsigned();
         let expires_at = ttl.and_then(|duration| {
             now.checked_add_signed(duration)
-                .map(|expiry| expiry.timestamp() as u64)
+                .map(|expiry| expiry.timestamp().max(0).cast_unsigned())
         });
 
         Self {
@@ -57,7 +57,7 @@ impl TaskClaim {
     #[must_use]
     pub fn is_expired(&self) -> bool {
         if let Some(expires_at) = self.expires_at {
-            let now = Utc::now().timestamp() as u64;
+            let now = Utc::now().timestamp().max(0).cast_unsigned();
             now >= expires_at
         } else {
             false
@@ -111,7 +111,7 @@ mod tests {
     #[test]
     fn boundary_expiry_is_expired() {
         // expires_at == now should be expired (now >= expires_at)
-        let now = Utc::now().timestamp() as u64;
+        let now = Utc::now().timestamp().max(0).cast_unsigned();
         assert!(claim("w1", Some(now)).is_expired());
     }
 
@@ -142,6 +142,20 @@ mod tests {
         let c = TaskClaim::new("i", crate::TaskId::from("t"), "w".into(), None);
         assert!(c.expires_at.is_none());
     }
+}
+
+/// A [`TaskClaim`] paired with a backend-assigned monotonic fencing generation.
+///
+/// Every fresh claim acquisition or expired-claim takeover advances
+/// `generation`. Backends supporting fenced writes verify that the live claim
+/// still matches `(worker_id, task_id, generation)` so a stalled worker whose
+/// lease was stolen cannot overwrite the new claimant's state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FencedTaskClaim {
+    /// Underlying claim metadata.
+    pub claim: TaskClaim,
+    /// Monotonic fencing token assigned when this claim was acquired.
+    pub generation: i64,
 }
 
 /// Information about an available task ready for execution.

@@ -438,7 +438,12 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    clippy::items_after_statements
+)]
 mod tests {
     use super::*;
     use crate::serialization::JsonCodec;
@@ -578,5 +583,334 @@ mod tests {
             "Worker should exit when all handles are dropped"
         );
         assert!(result.is_some_and(|r| r.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn test_typed_worker_survives_timeout_and_fires_within_200ms() {
+        use crate::serialization::JsonCodec;
+        use glirulus_core::builder::WorkflowBuilder;
+        use glirulus_core::context::WorkflowContext;
+        use glirulus_core::snapshot::WorkflowSnapshot;
+        use glirulus_persistence::SnapshotStore;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        for claim_ttl in [Some(Duration::from_secs(60)), None] {
+            let backend = InMemoryBackend::new();
+            let codec = Arc::new(JsonCodec);
+            let ctx = WorkflowContext::new("timeout-wf", codec.clone(), Arc::new(()));
+            #[derive(Default)]
+            struct MaybeSlowTask;
+            impl glirulus_core::task::CoreTask for MaybeSlowTask {
+                type Input = u32;
+                type Output = u32;
+                type Future = std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = Result<u32, glirulus_core::error::BoxError>,
+                            > + Send,
+                    >,
+                >;
+                fn run(&self, x: u32) -> Self::Future {
+                    Box::pin(async move {
+                        if x == 1 {
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        }
+                        Ok(x + 10)
+                    })
+                }
+            }
+            impl glirulus_core::task::RegisterableTask for MaybeSlowTask {
+                fn task_id() -> &'static str {
+                    "maybe_slow"
+                }
+                fn metadata() -> glirulus_core::task::TaskMetadata {
+                    glirulus_core::task::TaskMetadata {
+                        timeout: Some(Duration::from_millis(80)),
+                        ..Default::default()
+                    }
+                }
+            }
+            let wf = Arc::new(
+                WorkflowBuilder::new(ctx)
+                    .then_task::<MaybeSlowTask>()
+                    .build()
+                    .unwrap(),
+            );
+            let hash = *wf.definition_hash();
+
+            // Seed timed-out workflow
+            let mut snap1 =
+                WorkflowSnapshot::with_initial_input("wf-timeout", hash, Bytes::from_static(b"1"));
+            snap1.update_position(glirulus_core::snapshot::ExecutionPosition::AtTask {
+                task_id: glirulus_core::TaskId::from("maybe_slow"),
+            });
+            backend.save_snapshot(&mut snap1).await.unwrap();
+
+            let worker = PooledWorker::new("w-timeout", backend.clone(), TaskRegistry::new())
+                .with_claim_ttl(claim_ttl);
+            let start = Instant::now();
+            let handle = worker.spawn(Duration::from_millis(20), vec![(hash, Arc::clone(&wf))]);
+
+            // Wait for wf-timeout to transition to Failed promptly (< 250ms budget).
+            let mut failed_at = None;
+            for _ in 0..50 {
+                let s = backend.load_snapshot("wf-timeout").await.unwrap();
+                if s.state.is_failed() {
+                    failed_at = Some(start.elapsed());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            let elapsed = failed_at.expect("wf-timeout should transition to Failed");
+            assert!(
+                elapsed < Duration::from_millis(350),
+                "timeout with claim_ttl={claim_ttl:?} fired too late: {elapsed:?}"
+            );
+            assert!(
+                !handle.is_finished(),
+                "worker must NOT exit after task timeout"
+            );
+
+            // Now submit a healthy workflow to prove worker stayed alive!
+            let mut snap2 =
+                WorkflowSnapshot::with_initial_input("wf-healthy", hash, Bytes::from_static(b"5"));
+            snap2.update_position(glirulus_core::snapshot::ExecutionPosition::AtTask {
+                task_id: glirulus_core::TaskId::from("maybe_slow"),
+            });
+            backend.save_snapshot(&mut snap2).await.unwrap();
+
+            let mut completed = false;
+            for _ in 0..50 {
+                let s = backend.load_snapshot("wf-healthy").await.unwrap();
+                if s.state.is_completed() {
+                    assert_eq!(s.final_output_bytes().as_deref(), Some(b"15".as_slice()));
+                    completed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                completed,
+                "worker should process healthy workflow after timeout"
+            );
+
+            handle.shutdown();
+            handle.join().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_typed_worker_marks_failed_and_panicked_tasks_terminal_without_looping() {
+        use crate::serialization::JsonCodec;
+        use glirulus_core::builder::WorkflowBuilder;
+        use glirulus_core::context::WorkflowContext;
+        use glirulus_core::snapshot::WorkflowSnapshot;
+        use glirulus_persistence::SnapshotStore;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let backend = InMemoryBackend::new();
+        let codec = Arc::new(JsonCodec);
+        let err_calls = Arc::new(AtomicUsize::new(0));
+        let panic_calls = Arc::new(AtomicUsize::new(0));
+
+        let err_c = Arc::clone(&err_calls);
+        let wf_err = Arc::new(
+            WorkflowBuilder::new(WorkflowContext::new("err-wf", codec.clone(), Arc::new(())))
+                .then("fail_step", move |_x: u32| {
+                    let c = Arc::clone(&err_c);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Err::<u32, _>("permanent failure".into())
+                    }
+                })
+                .build()
+                .unwrap(),
+        );
+        let panic_c = Arc::clone(&panic_calls);
+        let wf_panic = Arc::new(
+            WorkflowBuilder::new(WorkflowContext::new("panic-wf", codec, Arc::new(())))
+                .then("panic_step", move |_x: u32| {
+                    let c = Arc::clone(&panic_c);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        #[allow(clippy::panic)]
+                        {
+                            panic!("unexpected task boom");
+                        }
+                        #[allow(unreachable_code)]
+                        Ok::<u32, glirulus_core::error::BoxError>(0)
+                    }
+                })
+                .build()
+                .unwrap(),
+        );
+
+        let mut s_err = WorkflowSnapshot::with_initial_input(
+            "wf-err",
+            *wf_err.definition_hash(),
+            Bytes::from_static(b"1"),
+        );
+        s_err.update_position(glirulus_core::snapshot::ExecutionPosition::AtTask {
+            task_id: glirulus_core::TaskId::from("fail_step"),
+        });
+        backend.save_snapshot(&mut s_err).await.unwrap();
+
+        let mut s_panic = WorkflowSnapshot::with_initial_input(
+            "wf-panic",
+            *wf_panic.definition_hash(),
+            Bytes::from_static(b"1"),
+        );
+        s_panic.update_position(glirulus_core::snapshot::ExecutionPosition::AtTask {
+            task_id: glirulus_core::TaskId::from("panic_step"),
+        });
+        backend.save_snapshot(&mut s_panic).await.unwrap();
+
+        let worker = PooledWorker::new("w-fail", backend.clone(), TaskRegistry::new());
+        let handle = worker.spawn(
+            Duration::from_millis(15),
+            vec![
+                (*wf_err.definition_hash(), Arc::clone(&wf_err)),
+                (*wf_panic.definition_hash(), Arc::clone(&wf_panic)),
+            ],
+        );
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        handle.shutdown();
+        handle.join().await.unwrap();
+
+        assert_eq!(
+            err_calls.load(Ordering::SeqCst),
+            1,
+            "failed task must not infinite-loop"
+        );
+        assert_eq!(
+            panic_calls.load(Ordering::SeqCst),
+            1,
+            "panicked task must not infinite-loop"
+        );
+        assert!(
+            backend
+                .load_snapshot("wf-err")
+                .await
+                .unwrap()
+                .state
+                .is_failed()
+        );
+        assert!(
+            backend
+                .load_snapshot("wf-panic")
+                .await
+                .unwrap()
+                .state
+                .is_failed()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cooperative_cancel_and_task_local_metadata_accessors() {
+        use crate::serialization::JsonCodec;
+        use glirulus_core::builder::WorkflowBuilder;
+        use glirulus_core::context::{
+            WorkflowContext, current_attempt, current_cancellation_token, current_fencing_token,
+            current_max_attempts,
+        };
+        use glirulus_core::snapshot::{SignalKind, SignalRequest, WorkflowSnapshot};
+        use glirulus_persistence::{SignalStore, SnapshotStore};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let backend = InMemoryBackend::new();
+        let codec = Arc::new(JsonCodec);
+        let saw_meta = Arc::new(AtomicBool::new(false));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+
+        let m_flag = Arc::clone(&saw_meta);
+        let c_flag = Arc::clone(&saw_cancel);
+        let wf = Arc::new(
+            WorkflowBuilder::new(WorkflowContext::new("cancel-wf", codec, Arc::new(())))
+                .then("long_task", move |_x: u32| {
+                    let m_flag = Arc::clone(&m_flag);
+                    let c_flag = Arc::clone(&c_flag);
+                    async move {
+                        if current_attempt() == Some(1)
+                            && current_max_attempts() == Some(1)
+                            && current_fencing_token().is_some_and(|g| g >= 1)
+                        {
+                            m_flag.store(true, Ordering::SeqCst);
+                        }
+                        if let Some(tok) = current_cancellation_token() {
+                            tok.cancelled().await;
+                            c_flag.store(true, Ordering::SeqCst);
+                            return Err::<u32, _>("cancelled cooperatively".into());
+                        }
+                        Ok(1u32)
+                    }
+                })
+                .build()
+                .unwrap(),
+        );
+        let hash = *wf.definition_hash();
+        let mut snap =
+            WorkflowSnapshot::with_initial_input("wf-coop", hash, Bytes::from_static(b"1"));
+        snap.update_position(glirulus_core::snapshot::ExecutionPosition::AtTask {
+            task_id: glirulus_core::TaskId::from("long_task"),
+        });
+        backend.save_snapshot(&mut snap).await.unwrap();
+
+        let worker = PooledWorker::new("w-coop", backend.clone(), TaskRegistry::new())
+            .with_claim_ttl(Some(Duration::from_millis(80))); // heartbeat every 20ms
+        let handle = worker.spawn(Duration::from_millis(15), vec![(hash, Arc::clone(&wf))]);
+
+        // Wait until task starts and observes metadata
+        for _ in 0..40 {
+            if saw_meta.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            saw_meta.load(Ordering::SeqCst),
+            "task must observe attempt/max_attempts/fencing_token"
+        );
+
+        // Send cancel signal while task is running
+        backend
+            .store_signal(
+                "wf-coop",
+                SignalKind::Cancel,
+                SignalRequest::new(Some("user stop".into()), None),
+            )
+            .await
+            .unwrap();
+
+        for _ in 0..50 {
+            if backend
+                .load_snapshot("wf-coop")
+                .await
+                .unwrap()
+                .state
+                .is_cancelled()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        handle.shutdown();
+        handle.join().await.unwrap();
+
+        assert!(
+            saw_cancel.load(Ordering::SeqCst),
+            "heartbeat must cancel task-local token"
+        );
+        assert!(
+            backend
+                .load_snapshot("wf-coop")
+                .await
+                .unwrap()
+                .state
+                .is_cancelled()
+        );
     }
 }

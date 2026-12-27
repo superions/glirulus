@@ -149,7 +149,7 @@ where
         &self,
         executor: E,
         instance_id: &str,
-        history_version: i32,
+        history_version: i64,
     ) -> Result<Vec<u8>, BackendError>
     where
         E: sqlx::PgExecutor<'e>,
@@ -181,7 +181,7 @@ where
         &self,
         tx: &mut PgConnection,
         instance_id: &str,
-    ) -> Result<Option<(WorkflowSnapshot, i32)>, BackendError> {
+    ) -> Result<Option<(WorkflowSnapshot, i64)>, BackendError> {
         self.lock_snapshot_for_mutation_inner(tx, instance_id, false)
             .await
     }
@@ -190,7 +190,7 @@ where
         &self,
         tx: &mut PgConnection,
         instance_id: &str,
-    ) -> Result<Option<(WorkflowSnapshot, i32)>, BackendError> {
+    ) -> Result<Option<(WorkflowSnapshot, i64)>, BackendError> {
         self.lock_snapshot_for_mutation_inner(tx, instance_id, true)
             .await
     }
@@ -200,7 +200,7 @@ where
         tx: &mut PgConnection,
         instance_id: &str,
         skip_locked: bool,
-    ) -> Result<Option<(WorkflowSnapshot, i32)>, BackendError> {
+    ) -> Result<Option<(WorkflowSnapshot, i64)>, BackendError> {
         // Statement 1 — take FOR UPDATE on s alone.
         //
         // IMPORTANT: this MUST be its own statement, not folded into a
@@ -238,7 +238,7 @@ where
             .map_err(PgError)?;
 
         let Some(row) = row else { return Ok(None) };
-        let history_version: i32 = row.try_get("history_version").map_err(PgError)?;
+        let history_version: i64 = row.try_get("history_version").map_err(PgError)?;
 
         // Statement 2 — blob + outputs in one round-trip.
         //
@@ -316,7 +316,7 @@ where
 pub(crate) async fn append_history(
     tx: &mut PgConnection,
     instance_id: &str,
-    version: i32,
+    version: i64,
     status: &str,
     current_task_id: Option<&[u8]>,
     data: &[u8],
@@ -337,4 +337,10 @@ pub(crate) async fn append_history(
     .await
     .map_err(PgError)?;
     Ok(())
+}
+
+/// Checked `i64` increment for snapshot history version numbers.
+pub(crate) fn next_history_version(prev: i64) -> Result<i64, BackendError> {
+    prev.checked_add(1)
+        .ok_or_else(|| BackendError::Backend("history_version overflow".into()))
 }

@@ -105,7 +105,12 @@ pub use worker::{
 };
 
 pub use glirulus_core::branch_key::BranchKey;
+pub use glirulus_core::context::{
+    CancellationToken, current_attempt, current_cancellation_token, current_fencing_token,
+    current_max_attempts, get_task_context,
+};
 pub use glirulus_core::deps::{Deps, DepsBuilder, DepsInjectable, MissingDep};
+pub use glirulus_core::task_claim::FencedTaskClaim;
 pub use glirulus_core::task_context;
 pub use glirulus_core::workflow::ConflictPolicy;
 #[cfg(feature = "macros")]

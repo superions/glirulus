@@ -55,5 +55,6 @@ pub use backend::{
     BackendError, PersistentBackend, SignalStore, SnapshotStore, TaskClaimStore, TaskResultStore,
     TaskWakeupHint,
 };
+pub use glirulus_core::task_claim::FencedTaskClaim;
 pub use in_memory::InMemoryBackend;
 pub use lifecycle::{PrepareRunOutcome, RunConflict, prepare_run};

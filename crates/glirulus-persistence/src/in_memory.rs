@@ -9,7 +9,7 @@ use glirulus_core::snapshot::{
     ExecutionPosition, PauseRequest, SignalKind, SignalRequest, TaskResult, WorkflowSnapshot,
     WorkflowSnapshotState,
 };
-use glirulus_core::task_claim::{AvailableTask, TaskClaim};
+use glirulus_core::task_claim::{AvailableTask, FencedTaskClaim, TaskClaim};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
@@ -32,6 +32,8 @@ type TaskResultsByInstance = HashMap<Arc<str>, HashMap<glirulus_core::TaskId, Ta
 pub struct InMemoryBackend {
     snapshots: Arc<RwLock<HashMap<Arc<str>, WorkflowSnapshot>>>,
     claims: Arc<RwLock<HashMap<String, TaskClaim>>>, // Key: "{instance_id}:{task_id}"
+    claim_generations: Arc<RwLock<HashMap<String, i64>>>,
+    claim_expiries: Arc<RwLock<HashMap<String, Option<chrono::DateTime<Utc>>>>>,
     signals: Arc<RwLock<SignalsByInstance>>,
     /// Buffered external events per `(instance_id, signal_name)`, FIFO order.
     events: Arc<RwLock<EventsBySignal>>,
@@ -124,6 +126,89 @@ impl SnapshotStore for InMemoryBackend {
     async fn list_snapshots(&self) -> Result<Vec<String>, BackendError> {
         let snapshots = self.snapshots.read().map_err(Self::lock_error)?;
         Ok(snapshots.keys().map(|k| k.to_string()).collect())
+    }
+
+    async fn save_snapshot_fenced(
+        &self,
+        snapshot: &mut WorkflowSnapshot,
+        claim: &FencedTaskClaim,
+    ) -> Result<(), BackendError> {
+        self.verify_fenced_claim(claim)?;
+        {
+            let snapshots = self.snapshots.read().map_err(Self::lock_error)?;
+            if let Some(existing) = snapshots.get(snapshot.instance_id.as_ref())
+                && existing.state.is_terminal()
+            {
+                return Err(BackendError::ClaimLost(format!(
+                    "workflow {} is already terminal",
+                    snapshot.instance_id
+                )));
+            }
+        }
+        self.save_snapshot(snapshot).await
+    }
+
+    async fn save_task_result_fenced(
+        &self,
+        instance_id: &str,
+        task_id: &glirulus_core::TaskId,
+        output: bytes::Bytes,
+        claim: &FencedTaskClaim,
+    ) -> Result<(), BackendError> {
+        self.verify_fenced_claim(claim)?;
+        {
+            let snapshots = self.snapshots.read().map_err(Self::lock_error)?;
+            if let Some(existing) = snapshots.get(instance_id)
+                && existing.state.is_terminal()
+            {
+                return Err(BackendError::ClaimLost(format!(
+                    "workflow {instance_id} is already terminal"
+                )));
+            }
+        }
+        self.save_task_result(instance_id, task_id, output).await
+    }
+}
+
+impl InMemoryBackend {
+    fn is_entry_expired(
+        claim: &TaskClaim,
+        expiries: &HashMap<String, Option<chrono::DateTime<Utc>>>,
+        key: &str,
+    ) -> bool {
+        match expiries.get(key) {
+            Some(Some(exact)) => Utc::now() >= *exact,
+            Some(None) => false,
+            None => claim.is_expired(),
+        }
+    }
+
+    fn verify_fenced_claim(&self, claim: &FencedTaskClaim) -> Result<(), BackendError> {
+        let key = Self::claim_key(&claim.claim.instance_id, &claim.claim.task_id);
+        let claims = self.claims.read().map_err(Self::lock_error)?;
+        let gens = self.claim_generations.read().map_err(Self::lock_error)?;
+        let expiries = self.claim_expiries.read().map_err(Self::lock_error)?;
+        let Some(live) = claims.get(&key) else {
+            return Err(BackendError::ClaimLost(format!(
+                "claim missing for {}:{}",
+                claim.claim.instance_id, claim.claim.task_id
+            )));
+        };
+        if Self::is_entry_expired(live, &expiries, &key) || live.worker_id != claim.claim.worker_id
+        {
+            return Err(BackendError::ClaimLost(format!(
+                "claim lost or expired for {}:{}",
+                claim.claim.instance_id, claim.claim.task_id
+            )));
+        }
+        let live_gen = gens.get(&key).copied().unwrap_or(1);
+        if live_gen != claim.generation {
+            return Err(BackendError::ClaimLost(format!(
+                "claim generation mismatch for {}:{} (expected {}, live {})",
+                claim.claim.instance_id, claim.claim.task_id, claim.generation, live_gen
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -394,22 +479,55 @@ impl TaskClaimStore for InMemoryBackend {
         worker_id: &str,
         ttl: Option<Duration>,
     ) -> Result<Option<TaskClaim>, BackendError> {
+        Ok(self
+            .claim_task_fenced(instance_id, task_id, worker_id, ttl)
+            .await?
+            .map(|f| f.claim))
+    }
+
+    async fn claim_task_fenced(
+        &self,
+        instance_id: &str,
+        task_id: &glirulus_core::TaskId,
+        worker_id: &str,
+        ttl: Option<Duration>,
+    ) -> Result<Option<FencedTaskClaim>, BackendError> {
+        // Refuse claiming when a cancel/pause signal is pending.
+        {
+            let signals = self.signals.read().map_err(Self::lock_error)?;
+            if signals.get(instance_id).is_some_and(|m| {
+                m.contains_key(&SignalKind::Cancel) || m.contains_key(&SignalKind::Pause)
+            }) {
+                return Ok(None);
+            }
+        }
         let key = Self::claim_key(instance_id, task_id);
         let mut claims = self.claims.write().map_err(Self::lock_error)?;
+        let mut gens = self.claim_generations.write().map_err(Self::lock_error)?;
+        let mut expiries = self.claim_expiries.write().map_err(Self::lock_error)?;
 
         // Check if already claimed and not expired
         if let Some(existing_claim) = claims.get(&key) {
-            if !existing_claim.is_expired() {
+            if !Self::is_entry_expired(existing_claim, &expiries, &key) {
                 return Ok(None); // Already claimed
             }
             // Expired claim, remove it
             claims.remove(&key);
+            expiries.remove(&key);
         }
 
+        let next_gen = gens.get(&key).copied().unwrap_or(0).saturating_add(1);
+        gens.insert(key.clone(), next_gen);
+
+        let exact_expiry = ttl.and_then(|d| Utc::now().checked_add_signed(d));
         // Create new claim
         let claim = TaskClaim::new(instance_id, *task_id, worker_id.to_string(), ttl);
-        claims.insert(key, claim.clone());
-        Ok(Some(claim))
+        claims.insert(key.clone(), claim.clone());
+        expiries.insert(key, exact_expiry);
+        Ok(Some(FencedTaskClaim {
+            claim,
+            generation: next_gen,
+        }))
     }
 
     async fn release_task_claim(
@@ -429,6 +547,9 @@ impl TaskClaimStore for InMemoryBackend {
                 )));
             }
             claims.remove(&key);
+            if let Ok(mut expiries) = self.claim_expiries.write() {
+                expiries.remove(&key);
+            }
             Ok(())
         } else {
             Err(BackendError::NotFound(format!(
@@ -447,29 +568,31 @@ impl TaskClaimStore for InMemoryBackend {
     ) -> Result<(), BackendError> {
         let key = Self::claim_key(instance_id, task_id);
         let mut claims = self.claims.write().map_err(Self::lock_error)?;
+        let mut expiries = self.claim_expiries.write().map_err(Self::lock_error)?;
 
         if let Some(claim) = claims.get_mut(&key) {
             if claim.worker_id != worker_id {
-                return Err(BackendError::Backend(format!(
+                return Err(BackendError::ClaimLost(format!(
                     "Claim owned by different worker: {}",
                     claim.worker_id
                 )));
             }
+            if Self::is_entry_expired(claim, &expiries, &key) {
+                return Err(BackendError::ClaimLost(format!(
+                    "Claim expired for {instance_id}:{task_id}"
+                )));
+            }
 
-            if let Some(expires_at) = claim.expires_at {
-                let expires_datetime = chrono::DateTime::from_timestamp(expires_at as i64, 0)
-                    .ok_or_else(|| BackendError::Backend("Invalid timestamp".to_string()))?;
-                let new_expiry = expires_datetime
+            if claim.expires_at.is_some() {
+                let new_expiry = Utc::now()
                     .checked_add_signed(additional_duration)
                     .ok_or_else(|| BackendError::Backend("Time overflow".to_string()))?;
-                claim.expires_at = Some(new_expiry.timestamp() as u64);
+                claim.expires_at = Some(new_expiry.timestamp().max(0).cast_unsigned());
+                expiries.insert(key, Some(new_expiry));
             }
             Ok(())
         } else {
-            Err(BackendError::NotFound(format!(
-                "{}:{}",
-                instance_id, task_id
-            )))
+            Err(BackendError::ClaimLost(format!("{instance_id}:{task_id}")))
         }
     }
 
@@ -483,7 +606,9 @@ impl TaskClaimStore for InMemoryBackend {
         // Clean up expired claims first
         {
             let mut claims = self.claims.write().map_err(Self::lock_error)?;
-            claims.retain(|_, claim| !claim.is_expired());
+            let mut expiries = self.claim_expiries.write().map_err(Self::lock_error)?;
+            claims.retain(|k, claim| !Self::is_entry_expired(claim, &expiries, k));
+            expiries.retain(|k, _| claims.contains_key(k));
         }
 
         // Collect delay-expired workflows that need position advancement
@@ -1052,7 +1177,7 @@ mod tests {
                 Duration::seconds(300),
             )
             .await;
-        assert!(matches!(result, Err(BackendError::Backend(_))));
+        assert!(matches!(result, Err(BackendError::ClaimLost(_))));
     }
 
     #[tokio::test]
@@ -1067,7 +1192,7 @@ mod tests {
                 Duration::seconds(300),
             )
             .await;
-        assert!(matches!(result, Err(BackendError::NotFound(_))));
+        assert!(matches!(result, Err(BackendError::ClaimLost(_))));
     }
 
     #[tokio::test]

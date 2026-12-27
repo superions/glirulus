@@ -11,7 +11,7 @@ use sqlx::Row;
 
 use crate::backend::PostgresBackend;
 use crate::error::PgError;
-use crate::history::append_history;
+use crate::history::{append_history, next_history_version};
 use crate::wakeup::{TASK_READY_CHANNEL, build_task_ready_payload};
 
 /// Optional caller policy resolves accepted outcomes, deadlines and stop before
@@ -221,8 +221,18 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
         &self,
         snapshot: &mut WorkflowSnapshot,
     ) -> Result<(), BackendError> {
+        self.save_snapshot_with_wait_fenced(snapshot, None).await
+    }
+
+    pub(crate) async fn save_snapshot_with_wait_fenced(
+        &self,
+        snapshot: &mut WorkflowSnapshot,
+        claim: Option<&glirulus_core::task_claim::FencedTaskClaim>,
+    ) -> Result<(), BackendError> {
         let Some((signal_name, deadline)) = parked_signal(snapshot) else {
-            return self.save_snapshot_mode(snapshot, false, false, None).await;
+            return self
+                .save_snapshot_mode_fenced(snapshot, false, false, None, claim)
+                .await;
         };
         let instance_id = snapshot.instance_id.to_string();
         let mut tx = self.pool.begin().await.map_err(PgError)?;
@@ -257,7 +267,7 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
         }
         // This flushes the preceding task's output before marking the signal task
         // complete; a snapshot carries only one unflushed output at a time.
-        self.save_snapshot_mode(snapshot, false, false, Some(&mut tx))
+        self.save_snapshot_mode_fenced(snapshot, false, false, Some(&mut tx), claim)
             .await?;
         self.advance_signal_in(&mut tx, snapshot, &signal_name, resolution)
             .await?;
@@ -729,7 +739,7 @@ where
         let error = snapshot.error_message().map(ToString::to_string);
         let pos_kind = snapshot.position_kind();
         let wake_at = snapshot.delay_wake_at();
-        let next_history_version = prev_history_version + 1;
+        let next_history_version = next_history_version(prev_history_version)?;
         // History row's `current_task_id` records the task the workflow
         // was interrupted at. `snapshot.current_task_id()` returns None
         // here because `mark_cancelled` already transitioned to the
@@ -860,7 +870,7 @@ where
         let task_count = snapshot.completed_task_count();
         let pos_kind = snapshot.position_kind();
         let wake_at = snapshot.delay_wake_at();
-        let next_history_version = prev_history_version + 1;
+        let next_history_version = next_history_version(prev_history_version)?;
         let notify_payload = build_task_ready_payload(&snapshot);
 
         // Pipeline UPDATE + pg_notify in one statement. Paused snapshots
@@ -955,7 +965,7 @@ where
         let task_count = snapshot.completed_task_count();
         let pos_kind = snapshot.position_kind();
         let wake_at = snapshot.delay_wake_at();
-        let next_history_version = prev_history_version + 1;
+        let next_history_version = next_history_version(prev_history_version)?;
         let notify_payload = build_task_ready_payload(&snapshot);
 
         // Unpause restores the snapshot to InProgress AtTask, so this is

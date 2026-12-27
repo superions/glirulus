@@ -536,8 +536,9 @@ where
         continuation: &WorkflowContinuation,
         snapshot: &mut WorkflowSnapshot,
         backend: &B,
+        claim: &glirulus_core::task_claim::FencedTaskClaim,
     ) -> Result<(), crate::error::RuntimeError> {
-        Self::resolve_loops_recursive(continuation, snapshot, backend).await
+        Self::resolve_loops_recursive(continuation, snapshot, backend, claim).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -545,6 +546,7 @@ where
         continuation: &'a WorkflowContinuation,
         snapshot: &'a mut WorkflowSnapshot,
         backend: &'a B,
+        claim: &'a glirulus_core::task_claim::FencedTaskClaim,
     ) -> Pin<
         Box<dyn std::future::Future<Output = Result<(), crate::error::RuntimeError>> + Send + 'a>,
     > {
@@ -574,7 +576,7 @@ where
                                         glirulus_core::TaskId::from(id),
                                         inner,
                                     );
-                                    backend.save_snapshot(snapshot).await?;
+                                    backend.save_snapshot_fenced(snapshot, claim).await?;
                                 }
                                 Ok((LoopDecision::Again, again_value)) => {
                                     let current_iter =
@@ -594,7 +596,7 @@ where
                       glirulus_core::workflow::MaxIterationsPolicy::ExitWithLast => {
                         snapshot.clear_loop_iteration(&glirulus_core::TaskId::from(id));
                         snapshot.mark_task_completed(glirulus_core::TaskId::from(id.as_str()), again_value);
-                        backend.save_snapshot(snapshot).await?;
+                        backend.save_snapshot_fenced(snapshot, claim).await?;
                       }
                     }
                                     } else {
@@ -610,7 +612,7 @@ where
                                             glirulus_core::TaskId::from(id),
                                             next_iter,
                                         );
-                                        backend.save_snapshot(snapshot).await?;
+                                        backend.save_snapshot_fenced(snapshot, claim).await?;
                                     }
                                 }
                                 Err(e) => {
@@ -625,9 +627,9 @@ where
                         }
                     }
                     // Recurse into body and next.
-                    Self::resolve_loops_recursive(body, snapshot, backend).await?;
+                    Self::resolve_loops_recursive(body, snapshot, backend, claim).await?;
                     if let Some(next) = next {
-                        Self::resolve_loops_recursive(next, snapshot, backend).await?;
+                        Self::resolve_loops_recursive(next, snapshot, backend, claim).await?;
                     }
                 }
                 WorkflowContinuation::Task { next, .. }
@@ -635,21 +637,21 @@ where
                 | WorkflowContinuation::AwaitSignal { next, .. }
                 | WorkflowContinuation::Branch { next, .. } => {
                     if let Some(next) = next {
-                        Self::resolve_loops_recursive(next, snapshot, backend).await?;
+                        Self::resolve_loops_recursive(next, snapshot, backend, claim).await?;
                     }
                 }
                 WorkflowContinuation::Fork { branches, join, .. } => {
                     for branch in branches {
-                        Self::resolve_loops_recursive(branch, snapshot, backend).await?;
+                        Self::resolve_loops_recursive(branch, snapshot, backend, claim).await?;
                     }
                     if let Some(join) = join {
-                        Self::resolve_loops_recursive(join, snapshot, backend).await?;
+                        Self::resolve_loops_recursive(join, snapshot, backend, claim).await?;
                     }
                 }
                 WorkflowContinuation::ChildWorkflow { child, next, .. } => {
-                    Self::resolve_loops_recursive(child, snapshot, backend).await?;
+                    Self::resolve_loops_recursive(child, snapshot, backend, claim).await?;
                     if let Some(next) = next {
-                        Self::resolve_loops_recursive(next, snapshot, backend).await?;
+                        Self::resolve_loops_recursive(next, snapshot, backend, claim).await?;
                     }
                 }
             }

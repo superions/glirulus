@@ -15,7 +15,7 @@ use chrono::Duration;
 use glirulus_core::snapshot::{
     PauseRequest, SignalKind, SignalRequest, WorkflowSnapshot, WorkflowSnapshotState,
 };
-use glirulus_core::task_claim::{AvailableTask, TaskClaim};
+use glirulus_core::task_claim::{AvailableTask, FencedTaskClaim, TaskClaim};
 
 /// Wire-side representation of a 32-byte SHA-256 hash.
 ///
@@ -301,6 +301,17 @@ pub enum BackendError {
     /// Cannot pause workflow in current state.
     #[error("Cannot pause workflow in state: {0}")]
     CannotPause(String),
+    /// Task claim was lost, stolen, or expired before commit or heartbeat completed.
+    #[error("Claim lost: {0}")]
+    ClaimLost(String),
+}
+
+impl BackendError {
+    /// Returns `true` if this error indicates a lost, stolen, or expired claim.
+    #[must_use]
+    pub fn is_claim_lost(&self) -> bool {
+        matches!(self, Self::ClaimLost(_))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -349,6 +360,32 @@ pub trait SnapshotStore: Send + Sync {
 
     /// List all snapshot instance IDs.
     fn list_snapshots(&self) -> impl Future<Output = Result<Vec<String>, BackendError>> + Send;
+
+    /// Save a workflow snapshot only if the caller still owns `claim`.
+    ///
+    /// Backends that enforce claim fencing verify `(worker_id, task_id, generation)`
+    /// and claim liveness before persisting, returning [`BackendError::ClaimLost`]
+    /// if the lease was stolen or expired. Default delegates to [`Self::save_snapshot`].
+    fn save_snapshot_fenced(
+        &self,
+        snapshot: &mut WorkflowSnapshot,
+        _claim: &FencedTaskClaim,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        self.save_snapshot(snapshot)
+    }
+
+    /// Save a single task result only if the caller still owns `claim`.
+    ///
+    /// Default delegates to [`Self::save_task_result`].
+    fn save_task_result_fenced(
+        &self,
+        instance_id: &str,
+        task_id: &glirulus_core::TaskId,
+        output: bytes::Bytes,
+        _claim: &FencedTaskClaim,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        self.save_task_result(instance_id, task_id, output)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -500,6 +537,27 @@ pub trait TaskClaimStore: Send + Sync {
         worker_id: &str,
         ttl: Option<Duration>,
     ) -> impl Future<Output = Result<Option<TaskClaim>, BackendError>> + Send;
+
+    /// Claim a task and return its monotonic fencing generation.
+    ///
+    /// Default wraps [`Self::claim_task`] with generation `1`.
+    fn claim_task_fenced(
+        &self,
+        instance_id: &str,
+        task_id: &glirulus_core::TaskId,
+        worker_id: &str,
+        ttl: Option<Duration>,
+    ) -> impl Future<Output = Result<Option<FencedTaskClaim>, BackendError>> + Send {
+        async move {
+            Ok(self
+                .claim_task(instance_id, task_id, worker_id, ttl)
+                .await?
+                .map(|claim| FencedTaskClaim {
+                    claim,
+                    generation: 1,
+                }))
+        }
+    }
 
     /// Release a task claim.
     fn release_task_claim(

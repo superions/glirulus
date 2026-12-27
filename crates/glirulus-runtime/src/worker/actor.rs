@@ -28,6 +28,32 @@ fn staggered_poll_interval(worker_id: &str, poll_interval: Duration) -> time::In
     time::interval_at(time::Instant::now() + offset, poll_interval)
 }
 
+/// Initial backoff after a transient backend poll or wakeup error.
+const POLL_ERROR_MIN_BACKOFF: Duration = Duration::from_millis(100);
+/// Ceiling on backoff after repeated backend poll or wakeup errors.
+const POLL_ERROR_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Sleep for `delay` or return `true` immediately if a shutdown command arrives.
+async fn sleep_backoff_or_shutdown(
+    delay: Duration,
+    cmd_rx: &mut mpsc::Receiver<WorkerCommand>,
+) -> bool {
+    tokio::select! {
+        biased;
+        cmd = cmd_rx.recv() => matches!(cmd, Some(WorkerCommand::Shutdown) | None),
+        () = time::sleep(delay) => false,
+    }
+}
+
+fn next_poll_backoff(current: &mut Option<Duration>) -> Duration {
+    let delay = match *current {
+        None => POLL_ERROR_MIN_BACKOFF,
+        Some(prev) => prev.saturating_mul(2).min(POLL_ERROR_MAX_BACKOFF),
+    };
+    *current = Some(delay);
+    delay
+}
+
 impl<B> Clone for WorkerHandle<B> {
     fn clone(&self) -> Self {
         Self {
@@ -257,6 +283,7 @@ where
     }
 
     /// Actor loop for external executor mode.
+    #[allow(clippy::too_many_lines)]
     async fn run_external_actor_loop(
         &self,
         poll_interval: Duration,
@@ -265,6 +292,7 @@ where
         mut cmd_rx: mpsc::Receiver<WorkerCommand>,
     ) -> Result<(), crate::error::RuntimeError> {
         let mut interval = staggered_poll_interval(&self.worker_id, poll_interval);
+        let mut error_backoff: Option<Duration> = None;
 
         loop {
             let hint = tokio::select! {
@@ -283,20 +311,37 @@ where
                     None
                 }
                 hint = self.backend.wait_for_wakeup(poll_interval) => {
-                    let hint = hint?;
-                    tracing::debug!(
-                        worker_id = %self.worker_id,
-                        has_hint = hint.is_some(),
-                        "wakeup notification",
-                    );
-                    hint
+                    match hint {
+                        Ok(hint) => {
+                            error_backoff = None;
+                            tracing::debug!(
+                                worker_id = %self.worker_id,
+                                has_hint = hint.is_some(),
+                                "wakeup notification",
+                            );
+                            hint
+                        }
+                        Err(e) => {
+                            let delay = next_poll_backoff(&mut error_backoff);
+                            tracing::warn!(
+                                worker_id = %self.worker_id,
+                                error = %e,
+                                backoff_ms = delay.as_millis(),
+                                "wait_for_wakeup failed; backing off",
+                            );
+                            if sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
+                                tracing::info!(worker_id = %self.worker_id, "Worker shutting down during backoff");
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                    }
                 }
             };
 
             if let Some(h) = hint.as_ref()
                 && !self.can_handle_hint(h, &workflows)
             {
-                // This optimization cuts PG load proportional to NOTIFY volume x fleet-tag-fragmentation.
                 tracing::trace!(
                     worker_id = %self.worker_id,
                     instance_id = %h.instance_id,
@@ -307,17 +352,30 @@ where
 
             if let Some(h) = hint.as_ref() {
                 match self.try_hinted_execute(h, &workflows, &executor).await {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(ref e) if e.is_timeout() => {
-                        tracing::error!(worker_id = %self.worker_id, error = %e, "Task timed out — worker shutting down");
-                        return Ok(());
+                    Ok(true) => {
+                        error_backoff = None;
+                        continue;
                     }
-                    Err(e) => return Err(e),
+                    Ok(false) => {
+                        error_backoff = None;
+                    }
+                    Err(e) => {
+                        let delay = next_poll_backoff(&mut error_backoff);
+                        tracing::warn!(
+                            worker_id = %self.worker_id,
+                            error = %e,
+                            backoff_ms = delay.as_millis(),
+                            "hinted task lookup failed; backing off",
+                        );
+                        if sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
+                            return Ok(());
+                        }
+                        continue;
+                    }
                 }
             }
 
-            let available_tasks = self
+            let available_tasks = match self
                 .backend
                 .find_available_tasks(
                     &self.worker_id,
@@ -326,7 +384,27 @@ where
                         .unwrap_or(chrono::Duration::MAX),
                     &self.tags,
                 )
-                .await?;
+                .await
+            {
+                Ok(tasks) => {
+                    error_backoff = None;
+                    tasks
+                }
+                Err(e) => {
+                    let delay = next_poll_backoff(&mut error_backoff);
+                    tracing::warn!(
+                        worker_id = %self.worker_id,
+                        error = %e,
+                        backoff_ms = delay.as_millis(),
+                        "find_available_tasks failed; backing off",
+                    );
+                    if sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
+                        tracing::info!(worker_id = %self.worker_id, "Worker shutting down during backoff");
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
 
             for task in available_tasks {
                 if let Ok(WorkerCommand::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) =
@@ -347,12 +425,12 @@ where
                         .await
                     {
                         Err(ref e) if e.is_timeout() => {
-                            tracing::error!(
+                            tracing::warn!(
                                 worker_id = %self.worker_id,
+                                instance_id = %task.instance_id,
                                 error = %e,
-                                "Task timed out — worker shutting down"
+                                "Task timed out — workflow settled, worker continuing"
                             );
-                            return Ok(());
                         }
                         Ok(_) => {
                             tracing::info!(worker_id = %self.worker_id, "completed task");
@@ -360,6 +438,7 @@ where
                         Err(e) => {
                             tracing::error!(
                                 worker_id = %self.worker_id,
+                                instance_id = %task.instance_id,
                                 error = %e,
                                 "task execution failed"
                             );
@@ -399,17 +478,29 @@ where
             .execute_external_task(&ext_wf, &task.workflow_definition_hash, executor, &task)
             .await
         {
-            Err(e) if e.is_timeout() => return Err(e),
+            Err(ref e) if e.is_timeout() => {
+                tracing::warn!(
+                    worker_id = %self.worker_id,
+                    instance_id = %task.instance_id,
+                    error = %e,
+                    "Hinted task timed out — workflow settled, worker continuing"
+                );
+            }
             Ok(_) => tracing::info!(worker_id = %self.worker_id, "completed hinted task"),
             Err(e) => {
-                tracing::error!(worker_id = %self.worker_id, error = %e, "hinted task execution failed");
+                tracing::error!(
+                    worker_id = %self.worker_id,
+                    instance_id = %task.instance_id,
+                    error = %e,
+                    "hinted task execution failed"
+                );
             }
         }
         Ok(true)
     }
 
     /// The actor loop: poll for tasks, execute them, respond to shutdown.
-    ///
+    #[allow(clippy::too_many_lines)]
     async fn run_actor_loop<C, Input, M>(
         &self,
         poll_interval: Duration,
@@ -426,10 +517,9 @@ where
             + 'static,
     {
         let mut interval = staggered_poll_interval(&self.worker_id, poll_interval);
+        let mut error_backoff: Option<Duration> = None;
 
         loop {
-            // In-process mode only filters irrelevant wakes; the direct-
-            // claim shortcut lives on the external-executor path.
             let hint = tokio::select! {
                 biased;
 
@@ -446,20 +536,37 @@ where
                     None
                 }
                 hint = self.backend.wait_for_wakeup(poll_interval) => {
-                    let hint = hint?;
-                    tracing::debug!(
-                        worker_id = %self.worker_id,
-                        has_hint = hint.is_some(),
-                        "wakeup notification",
-                    );
-                    hint
+                    match hint {
+                        Ok(hint) => {
+                            error_backoff = None;
+                            tracing::debug!(
+                                worker_id = %self.worker_id,
+                                has_hint = hint.is_some(),
+                                "wakeup notification",
+                            );
+                            hint
+                        }
+                        Err(e) => {
+                            let delay = next_poll_backoff(&mut error_backoff);
+                            tracing::warn!(
+                                worker_id = %self.worker_id,
+                                error = %e,
+                                backoff_ms = delay.as_millis(),
+                                "wait_for_wakeup failed; backing off",
+                            );
+                            if sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
+                                tracing::info!(worker_id = %self.worker_id, "Worker shutting down during backoff");
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                    }
                 }
             };
 
             if let Some(h) = hint.as_ref()
                 && !self.can_handle_hint(h, &workflows)
             {
-                // This optimization cuts PG load proportional to NOTIFY volume x fleet-tag-fragmentation.
                 tracing::trace!(
                     worker_id = %self.worker_id,
                     instance_id = %h.instance_id,
@@ -468,7 +575,7 @@ where
                 continue;
             }
 
-            let available_tasks = self
+            let available_tasks = match self
                 .backend
                 .find_available_tasks(
                     &self.worker_id,
@@ -477,7 +584,27 @@ where
                         .unwrap_or(chrono::Duration::MAX),
                     &self.tags,
                 )
-                .await?;
+                .await
+            {
+                Ok(tasks) => {
+                    error_backoff = None;
+                    tasks
+                }
+                Err(e) => {
+                    let delay = next_poll_backoff(&mut error_backoff);
+                    tracing::warn!(
+                        worker_id = %self.worker_id,
+                        error = %e,
+                        backoff_ms = delay.as_millis(),
+                        "find_available_tasks failed; backing off",
+                    );
+                    if sleep_backoff_or_shutdown(delay, &mut cmd_rx).await {
+                        tracing::info!(worker_id = %self.worker_id, "Worker shutting down during backoff");
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
 
             for task in available_tasks {
                 if let Ok(WorkerCommand::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) =
@@ -490,16 +617,16 @@ where
                 if let Some((_, workflow)) = workflows
                     .iter()
                     .find(|(hash, _)| *hash == task.workflow_definition_hash)
-                // hash and task.workflow_definition_hash are both DefinitionHash
                 {
+                    let instance_id = Arc::clone(&task.instance_id);
                     match self.execute_task(workflow.as_ref(), task).await {
                         Err(ref e) if e.is_timeout() => {
-                            tracing::error!(
+                            tracing::warn!(
                                 worker_id = %self.worker_id,
+                                instance_id = %instance_id,
                                 error = %e,
-                                "Task timed out — worker shutting down"
+                                "Task timed out — workflow settled, worker continuing"
                             );
-                            return Ok(());
                         }
                         Ok(_) => {
                             tracing::info!(worker_id = %self.worker_id, "completed task");
@@ -507,6 +634,7 @@ where
                         Err(e) => {
                             tracing::error!(
                                 worker_id = %self.worker_id,
+                                instance_id = %instance_id,
                                 error = %e,
                                 "task execution failed"
                             );

@@ -20,3 +20,16 @@ impl From<PgError> for BackendError {
         }
     }
 }
+
+/// Returns `true` when `err` is a transient PostgreSQL failure safe to retry
+/// (serialization failure, deadlock, connection drop, or pool timeout).
+pub(crate) fn is_transient_pg_error(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Database(db_err) => matches!(
+            db_err.code().as_deref(),
+            Some("40001" | "40P01" | "57P01" | "57P02" | "57P03" | "08000" | "08003" | "08006")
+        ),
+        _ => false,
+    }
+}

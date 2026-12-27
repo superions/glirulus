@@ -6,8 +6,10 @@ use glirulus_persistence::{BackendError, SnapshotStore};
 use sqlx::Row;
 
 use crate::backend::PostgresBackend;
-use crate::error::PgError;
+use crate::error::{PgError, is_transient_pg_error};
+use crate::history::next_history_version;
 use crate::wakeup::{TASK_READY_CHANNEL, build_task_ready_payload};
+use glirulus_core::task_claim::FencedTaskClaim;
 
 impl<C> SnapshotStore for PostgresBackend<C>
 where
@@ -40,90 +42,28 @@ where
         task_id: &glirulus_core::TaskId,
         output: bytes::Bytes,
     ) -> Result<(), BackendError> {
-        tracing::debug!("saving task result");
-        let mut tx = self.pool.begin().await.map_err(PgError)?;
+        self.save_task_result_with_retry(instance_id, task_id, output, None)
+            .await
+    }
 
-        // FOR UPDATE on s serialises read-modify-write across this path
-        // and signal_store's mutators — TaskClaim only protects against
-        // peer workers, not against concurrent check_and_cancel.
-        let (mut snapshot, prev_history_version) = self
-            .lock_snapshot_for_mutation(&mut tx, instance_id)
-            .await?
-            .ok_or_else(|| BackendError::NotFound(instance_id.to_string()))?;
+    async fn save_snapshot_fenced(
+        &self,
+        snapshot: &mut WorkflowSnapshot,
+        claim: &FencedTaskClaim,
+    ) -> Result<(), BackendError> {
+        self.save_snapshot_with_wait_fenced(snapshot, Some(claim))
+            .await
+    }
 
-        let output_bytes = output.clone();
-        snapshot.mark_task_completed(*task_id, output);
-
-        let (data, data_hash) = self.encode_blob(&mut snapshot)?;
-        let status = snapshot.state.as_ref();
-        let current_bytes: Option<[u8; 32]> = snapshot.current_task_id().map(|t| *t.as_bytes());
-        let current: Option<&[u8]> = current_bytes.as_ref().map(<[u8; 32]>::as_slice);
-        let task_count = snapshot.completed_task_count();
-        let next_history_version = prev_history_version + 1;
-
-        // UPDATE snapshots + INSERT history + UPSERT workflow_tasks in
-        // one CTE — the lock acquired above by
-        // lock_snapshot_for_mutation is still held in this same tx, so
-        // all three writes commit together.
-        //
-        // NOTIFY is deliberately NOT emitted here: `current_task_id`
-        // has just been marked completed in `completed_tasks` but the
-        // snapshot row's `current_task_id` still points at it (the
-        // position advance happens in the immediately-following
-        // `save_snapshot` from `commit_task_result`). A NOTIFY here
-        // would carry a stale hint — recipients would call
-        // `find_hinted_task`, hydrate workflow_tasks, see the task
-        // already completed in `completed_tasks`, and bail. On the
-        // linear bench this stale half doubled NOTIFY pressure and
-        // blew through the 16 384-slot mpmc channel (~9 600 drops on
-        // CI), forcing workers onto the slower polling fallback.
-        sqlx::query(
-            "WITH upd AS (
-                 UPDATE sayiir_workflow_snapshots
-                 SET status = $1, current_task_id = $2,
-                     completed_task_count = $3, history_version = $4,
-                     data_hash = $5, updated_at = now()
-                 WHERE instance_id = $6
-                 RETURNING 1
-             ),
-             hist AS (
-                 INSERT INTO sayiir_workflow_snapshot_history
-                     (instance_id, version, status, current_task_id, data, data_hash)
-                 VALUES ($6, $4, $1, $2, $7, $5)
-                 RETURNING 1
-             ),
-             task AS (
-                 INSERT INTO sayiir_workflow_tasks
-                     (instance_id, task_id, status, completed_at, output)
-                 VALUES ($6, $8, 'completed', now(), $9)
-                 ON CONFLICT (instance_id, task_id) DO UPDATE SET
-                     status = 'completed', completed_at = now(), error = NULL,
-                     output = EXCLUDED.output
-                 RETURNING 1
-             )
-             -- Anchor the outer SELECT to `upd` so the structural
-             -- defence against unreferenced-CTE pruning matches
-             -- save_snapshot. upd/hist/task are all DML so PG executes
-             -- them unconditionally regardless of references, but any
-             -- future refactor that converts one to a non-DML CTE
-             -- would silently drop the write without this anchor.
-             SELECT 1 FROM upd",
-        )
-        .bind(status) // $1
-        .bind(current) // $2
-        .bind(task_count) // $3
-        .bind(next_history_version) // $4
-        .bind(data_hash.as_slice()) // $5
-        .bind(instance_id) // $6
-        .bind(&data) // $7
-        .bind(task_id.as_bytes().as_slice()) // $8
-        .bind(output_bytes.as_ref()) // $9
-        .execute(&mut *tx)
-        .await
-        .map_err(PgError)?;
-
-        tx.commit().await.map_err(PgError)?;
-        Ok(())
+    async fn save_task_result_fenced(
+        &self,
+        instance_id: &str,
+        task_id: &glirulus_core::TaskId,
+        output: bytes::Bytes,
+        claim: &FencedTaskClaim,
+    ) -> Result<(), BackendError> {
+        self.save_task_result_with_retry(instance_id, task_id, output, Some(claim))
+            .await
     }
 
     #[tracing::instrument(
@@ -145,7 +85,7 @@ where
         .map_err(PgError)?
         .ok_or_else(|| BackendError::NotFound(instance_id.to_string()))?;
 
-        let history_version: i32 = row.try_get("history_version").map_err(PgError)?;
+        let history_version: i64 = row.try_get("history_version").map_err(PgError)?;
         let data = self
             .fetch_blob(&self.pool, instance_id, history_version)
             .await?;
@@ -263,7 +203,144 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
     ) -> Result<(), BackendError> {
         self.save_snapshot_mode(snapshot, true, false, None).await
     }
-    #[allow(clippy::too_many_lines)]
+    async fn save_task_result_with_retry(
+        &self,
+        instance_id: &str,
+        task_id: &glirulus_core::TaskId,
+        output: bytes::Bytes,
+        claim: Option<&FencedTaskClaim>,
+    ) -> Result<(), BackendError> {
+        const MAX_ATTEMPTS: usize = 4;
+        let mut backoff_ms: u64 = 25;
+        for attempt in 1..=MAX_ATTEMPTS {
+            match self
+                .save_task_result_once(instance_id, task_id, output.clone(), claim)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(SaveTaskErr::Transient(err)) if attempt < MAX_ATTEMPTS => {
+                    tracing::warn!(
+                        instance_id = %instance_id,
+                        task_id = %task_id,
+                        attempt,
+                        error = %err,
+                        "transient Postgres error on save_task_result; retrying",
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = backoff_ms.saturating_mul(2).min(500);
+                }
+                Err(SaveTaskErr::Transient(err)) => return Err(PgError(err).into()),
+                Err(SaveTaskErr::Fatal(err)) => return Err(err),
+            }
+        }
+        unreachable!("retry loop always returns on attempt == MAX_ATTEMPTS")
+    }
+
+    async fn save_task_result_once(
+        &self,
+        instance_id: &str,
+        task_id: &glirulus_core::TaskId,
+        output: bytes::Bytes,
+        claim: Option<&FencedTaskClaim>,
+    ) -> Result<(), SaveTaskErr> {
+        tracing::debug!("saving task result");
+        let mut tx = self.pool.begin().await.map_err(SaveTaskErr::from_sqlx)?;
+
+        if let Some(fenced) = claim {
+            let live: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM sayiir_workflow_claims
+                     WHERE instance_id = $1
+                       AND worker_id = $2
+                       AND task_id = $3
+                       AND generation = $4
+                       AND (expires_at IS NULL OR expires_at > now())
+                 )",
+            )
+            .bind(instance_id)
+            .bind(&fenced.claim.worker_id)
+            .bind(fenced.claim.task_id.as_bytes().as_slice())
+            .bind(fenced.generation)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(SaveTaskErr::from_sqlx)?;
+            if !live {
+                return Err(SaveTaskErr::Fatal(BackendError::ClaimLost(format!(
+                    "claim lost for {instance_id}:{}",
+                    fenced.claim.task_id
+                ))));
+            }
+        }
+
+        let (mut snapshot, prev_history_version) = self
+            .lock_snapshot_for_mutation(&mut tx, instance_id)
+            .await
+            .map_err(SaveTaskErr::Fatal)?
+            .ok_or_else(|| SaveTaskErr::Fatal(BackendError::NotFound(instance_id.to_string())))?;
+
+        if snapshot.state.is_terminal() {
+            return Err(SaveTaskErr::Fatal(BackendError::Backend(format!(
+                "cannot save task result on terminal workflow {instance_id}"
+            ))));
+        }
+
+        let output_bytes = output.clone();
+        snapshot.mark_task_completed(*task_id, output);
+
+        let (data, data_hash) = self
+            .encode_blob(&mut snapshot)
+            .map_err(SaveTaskErr::Fatal)?;
+        let status = snapshot.state.as_ref();
+        let current_bytes: Option<[u8; 32]> = snapshot.current_task_id().map(|t| *t.as_bytes());
+        let current: Option<&[u8]> = current_bytes.as_ref().map(<[u8; 32]>::as_slice);
+        let task_count = snapshot.completed_task_count();
+        let next_history_version =
+            next_history_version(prev_history_version).map_err(SaveTaskErr::Fatal)?;
+
+        sqlx::query(
+            "WITH upd AS (
+                 UPDATE sayiir_workflow_snapshots
+                 SET status = $1, current_task_id = $2,
+                     completed_task_count = $3, history_version = $4,
+                     data_hash = $5, updated_at = now()
+                 WHERE instance_id = $6
+                   AND status NOT IN ('Completed', 'Failed', 'Cancelled')
+                 RETURNING 1
+             ),
+             hist AS (
+                 INSERT INTO sayiir_workflow_snapshot_history
+                     (instance_id, version, status, current_task_id, data, data_hash)
+                 SELECT $6, $4, $1, $2, $7, $5 FROM upd
+                 RETURNING 1
+             ),
+             task AS (
+                 INSERT INTO sayiir_workflow_tasks
+                     (instance_id, task_id, status, completed_at, output)
+                 SELECT $6, $8, 'completed', now(), $9 FROM upd
+                 ON CONFLICT (instance_id, task_id) DO UPDATE SET
+                     status = 'completed', completed_at = now(), error = NULL,
+                     output = EXCLUDED.output
+                 RETURNING 1
+             )
+             SELECT 1 FROM upd",
+        )
+        .bind(status)
+        .bind(current)
+        .bind(task_count)
+        .bind(next_history_version)
+        .bind(data_hash.as_slice())
+        .bind(instance_id)
+        .bind(&data)
+        .bind(task_id.as_bytes().as_slice())
+        .bind(output_bytes.as_ref())
+        .execute(&mut *tx)
+        .await
+        .map_err(SaveTaskErr::from_sqlx)?;
+
+        tx.commit().await.map_err(SaveTaskErr::from_sqlx)?;
+        Ok(())
+    }
+
     pub(crate) async fn save_snapshot_mode(
         &self,
         snapshot: &mut WorkflowSnapshot,
@@ -271,6 +348,23 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
         create_only: bool,
         connection: Option<&mut sqlx::PgConnection>,
     ) -> Result<(), BackendError> {
+        self.save_snapshot_mode_fenced(snapshot, restart_failed, create_only, connection, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn save_snapshot_mode_fenced(
+        &self,
+        snapshot: &mut WorkflowSnapshot,
+        restart_failed: bool,
+        create_only: bool,
+        connection: Option<&mut sqlx::PgConnection>,
+        fenced_claim: Option<&FencedTaskClaim>,
+    ) -> Result<(), BackendError> {
+        glirulus_core::validate_instance_id(snapshot.instance_id.as_ref())
+            .map_err(|e| BackendError::Backend(e.to_string()))?;
+        glirulus_core::validation::validate_task_tags(&snapshot.task_tags)
+            .map_err(BackendError::Backend)?;
         tracing::debug!("saving snapshot");
         let (data, data_hash) = self.encode_blob_preserving(snapshot)?;
         let status = snapshot.state.as_ref();
@@ -339,15 +433,35 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
         // the CTE chain to be a valid statement, but the value is not
         // read on the caller side. `.execute()` skips PgRow allocation
         // on the Rust side while still driving the full CTE on PG.
+        let fence_worker: Option<&str> = fenced_claim.map(|c| c.claim.worker_id.as_str());
+        let fence_task_bytes: Option<[u8; 32]> = fenced_claim.map(|c| *c.claim.task_id.as_bytes());
+        let fence_task: Option<&[u8]> = fence_task_bytes.as_ref().map(<[u8; 32]>::as_slice);
+        let fence_gen: Option<i64> = fenced_claim.map(|c| c.generation);
+
         let query = "
-            WITH snap AS (
+            WITH claim_gate AS (
+                SELECT (
+                    $23::text IS NULL
+                    OR EXISTS (
+                        SELECT 1 FROM sayiir_workflow_claims c
+                        WHERE c.instance_id = $1
+                          AND c.worker_id = $23
+                          AND c.task_id = $24
+                          AND c.generation = $25
+                          AND (c.expires_at IS NULL OR c.expires_at > now())
+                    )
+                ) AS ok
+            ),
+            snap AS (
                 INSERT INTO sayiir_workflow_snapshots
                     (instance_id, status, definition_hash, current_task_id,
                      completed_task_count, error, position_kind, delay_wake_at,
                      trace_parent, task_priority, task_tags, signal_name, data_hash,
                      completed_at, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12, $22, $13,
-                        CASE WHEN $7 THEN now() ELSE NULL END, now())
+                SELECT $1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12, $22, $13,
+                       CASE WHEN $7 THEN now() ELSE NULL END, now()
+                FROM claim_gate
+                WHERE claim_gate.ok
                 ON CONFLICT (instance_id) DO UPDATE SET
                     status = $2,
                     definition_hash = $3,
@@ -422,9 +536,13 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
             -- tests catch that regression. CASE keeps the conditional
             -- behaviour — `pg_notify` is only evaluated when the
             -- payload is non-NULL because CASE short-circuits its arms.
-            SELECT history_version,
-                   CASE WHEN $17 IS NOT NULL THEN pg_notify($16, $17) END
-            FROM snap
+            SELECT
+                (SELECT ok FROM claim_gate) AS claim_ok,
+                (SELECT history_version FROM snap) AS history_version,
+                CASE
+                    WHEN EXISTS (SELECT 1 FROM snap) AND $17 IS NOT NULL
+                    THEN pg_notify($16, $17)
+                END
         ";
 
         let write = sqlx::query(query)
@@ -449,21 +567,55 @@ impl<C: codec::SnapshotCodec> PostgresBackend<C> {
             .bind(last_completed_output_slice) // $19
             .bind(restart_failed) // $20
             .bind(create_only) // $21
-            .bind(signal_name); // $22
-        let changed = match connection {
-            Some(connection) => write.execute(connection).await,
-            None => write.execute(&self.pool).await,
+            .bind(signal_name) // $22
+            .bind(fence_worker) // $23
+            .bind(fence_task) // $24
+            .bind(fence_gen); // $25
+        let row = match connection {
+            Some(connection) => write.fetch_one(connection).await,
+            None => write.fetch_one(&self.pool).await,
         }
         .map_err(PgError)?;
-        if restart_failed && changed.rows_affected() == 0 {
-            return Err(BackendError::Backend(
-                "failed snapshot cannot be restarted".into(),
-            ));
+        let claim_ok: bool = row.try_get("claim_ok").map_err(PgError)?;
+        let written_version: Option<i64> = row.try_get("history_version").map_err(PgError)?;
+        if !claim_ok {
+            return Err(BackendError::ClaimLost(format!(
+                "claim lost for {}",
+                snapshot.instance_id
+            )));
+        }
+        if written_version.is_none() {
+            if restart_failed {
+                return Err(BackendError::Backend(
+                    "failed snapshot cannot be restarted".into(),
+                ));
+            }
+            if !create_only {
+                return Err(BackendError::Backend(format!(
+                    "cannot overwrite terminal snapshot for {}",
+                    snapshot.instance_id
+                )));
+            }
         }
         // The last completed output (if any) is now durable in
         // `workflow_tasks`; clear the marker so a later save of this same
         // in-memory snapshot binds NULL instead of re-shipping the bytes.
         snapshot.output_unflushed = false;
         Ok(())
+    }
+}
+
+enum SaveTaskErr {
+    Transient(sqlx::Error),
+    Fatal(BackendError),
+}
+
+impl SaveTaskErr {
+    fn from_sqlx(err: sqlx::Error) -> Self {
+        if is_transient_pg_error(&err) {
+            Self::Transient(err)
+        } else {
+            Self::Fatal(PgError(err).into())
+        }
     }
 }

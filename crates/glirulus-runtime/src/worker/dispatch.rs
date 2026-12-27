@@ -1,34 +1,54 @@
-//! Claimed task execution, deadlines and checkpoint settlement.
+//! Claimed task execution, deadlines, heartbeats, and fenced checkpoint settlement.
 
 use super::{ExternalTaskExecutor, ExternalWorkflow, PooledWorker};
 use bytes::Bytes;
 use futures::FutureExt;
 use glirulus_core::codec::{Codec, EnvelopeCodec, sealed};
-use glirulus_core::context::{TaskExecutionContext, with_task_context};
+use glirulus_core::context::{
+    CancellationToken, TaskExecutionContext, TaskExecutionMeta, with_task_context_and_meta,
+};
 use glirulus_core::error::WorkflowError;
-use glirulus_core::snapshot::{TaskDeadline, WorkflowSnapshot};
-use glirulus_core::task_claim::AvailableTask;
+use glirulus_core::snapshot::{SignalKind, TaskDeadline, WorkflowSnapshot};
+use glirulus_core::task_claim::{AvailableTask, FencedTaskClaim};
 use glirulus_core::workflow::{Workflow, WorkflowContinuation, WorkflowStatus};
-use glirulus_persistence::{PersistentBackend, TaskClaimStore};
+use glirulus_persistence::{BackendError, PersistentBackend, TaskClaimStore};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::time;
 
-/// Owns a claimed task and provides explicit release methods.
+/// Maximum ceiling on heartbeat interval (15 seconds).
+const MAX_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Consecutive heartbeat extension errors before aborting the in-flight task.
+const MAX_CONSECUTIVE_EXTEND_FAILURES: u32 = 3;
+
+/// Owns a claimed task along with its monotonic fencing generation and provides
+/// explicit release methods.
 ///
 /// No `Drop` impl — callers must explicitly call `release()` or `release_quietly()`.
 struct ActiveTaskClaim<'a, B> {
     backend: &'a B,
-    instance_id: std::sync::Arc<str>,
-    task_id: glirulus_core::TaskId,
-    worker_id: String,
+    fenced: FencedTaskClaim,
 }
 
 impl<B: TaskClaimStore> ActiveTaskClaim<'_, B> {
+    fn instance_id(&self) -> &Arc<str> {
+        &self.fenced.claim.instance_id
+    }
+
+    fn task_id(&self) -> glirulus_core::TaskId {
+        self.fenced.claim.task_id
+    }
+
+    fn worker_id(&self) -> &str {
+        &self.fenced.claim.worker_id
+    }
+
     /// Release the claim, propagating backend errors.
     async fn release(self) -> Result<(), crate::error::RuntimeError> {
         self.backend
-            .release_task_claim(&self.instance_id, &self.task_id, &self.worker_id)
+            .release_task_claim(self.instance_id(), &self.task_id(), self.worker_id())
             .await?;
         Ok(())
     }
@@ -39,6 +59,14 @@ impl<B: TaskClaimStore> ActiveTaskClaim<'_, B> {
     }
 }
 
+/// Reason `run_with_heartbeat` aborted a running task before it returned.
+enum HeartbeatAbort {
+    /// Independent deadline timer fired.
+    Timeout(crate::error::RuntimeError),
+    /// Lease was lost (`ClaimLost`) or 3 consecutive heartbeat extensions failed.
+    LeaseLost(BackendError),
+}
+
 /// Outcome of running a task through `execute_with_deadline`.
 enum ExecutionOutcome {
     /// Task completed successfully.
@@ -47,19 +75,35 @@ enum ExecutionOutcome {
     TaskError(crate::error::RuntimeError),
     /// Task panicked.
     Panic(Box<dyn std::any::Any + Send>),
-    /// Heartbeat detected an expired deadline (active cancellation).
+    /// Exact deadline timer expired (active cancellation).
     Timeout(crate::error::RuntimeError),
+    /// Lease was lost during execution — do not overwrite snapshot or release claim.
+    LeaseLost(BackendError),
 }
 
 /// Extract a human-readable message from a panic payload.
 fn extract_panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
-        s.to_string()
+        (*s).to_string()
     } else if let Some(s) = payload.downcast_ref::<String>() {
         s.clone()
     } else {
         "Task panicked with unknown payload".to_string()
     }
+}
+
+/// Compute heartbeat cadence from `claim_ttl`: `(ttl / 4).min(15s)`, floored at 1ms.
+fn heartbeat_interval(ttl: Duration) -> Duration {
+    (ttl / 4)
+        .min(MAX_HEARTBEAT_INTERVAL)
+        .max(Duration::from_millis(1))
+}
+
+fn is_claim_lost_runtime_err(err: &crate::error::RuntimeError) -> bool {
+    matches!(
+        err,
+        crate::error::RuntimeError::Backend(BackendError::ClaimLost(_))
+    )
 }
 
 impl<B> PooledWorker<B>
@@ -84,7 +128,6 @@ where
         executor: &ExternalTaskExecutor,
         available_task: &AvailableTask,
     ) -> Result<WorkflowStatus, crate::error::RuntimeError> {
-        // Link current span to the workflow's trace context (cross-worker propagation)
         #[cfg(feature = "otel")]
         if let Some(ref tp) = available_task.trace_parent {
             use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -92,9 +135,6 @@ where
             let _ = tracing::Span::current().set_parent(remote_ctx);
         }
 
-        // Workers that lose the claim race drop the `available_task`
-        // (and its `Arc<WorkflowSnapshot>`) cheaply — keep the deep
-        // clone strictly past the claim_task gate.
         let already_completed = Self::validate_task_preconditions(
             definition_hash,
             &ext_wf.task_index,
@@ -111,7 +151,6 @@ where
             return Ok(status);
         }
 
-        // Past the claim gate — now pay for the deep clone exactly once.
         let mut snapshot = (*available_task.snapshot).clone();
         if !already_completed
             && Self::park_dispatched_control(
@@ -120,7 +159,21 @@ where
                 &mut snapshot,
             )?
         {
-            self.backend.save_snapshot(&mut snapshot).await?;
+            match self
+                .backend
+                .save_snapshot_fenced(&mut snapshot, &claim.fenced)
+                .await
+            {
+                Ok(()) => {}
+                Err(BackendError::ClaimLost(msg)) => {
+                    tracing::warn!(instance_id = %available_task.instance_id, error = %msg, "claim lost while parking control");
+                    return Ok(WorkflowStatus::InProgress);
+                }
+                Err(e) => {
+                    claim.release_quietly().await;
+                    return Err(e.into());
+                }
+            }
             self.drain_pending_signal(&available_task.instance_id, &mut snapshot)
                 .await?;
             claim.release().await?;
@@ -143,8 +196,16 @@ where
             "Executing task (external)"
         );
 
+        let cancel_token = CancellationToken::new();
         let execution_result = self
-            .execute_with_deadline_ext(ext_wf, executor, available_task, &mut snapshot, &claim)
+            .execute_with_deadline_ext(
+                ext_wf,
+                executor,
+                available_task,
+                &mut snapshot,
+                &claim,
+                cancel_token.clone(),
+            )
             .await;
 
         self.settle_execution_result_ext(
@@ -154,6 +215,7 @@ where
             available_task,
             &mut snapshot,
             claim,
+            &cancel_token,
         )
         .await
     }
@@ -166,11 +228,10 @@ where
         available_task: &AvailableTask,
         snapshot: &mut WorkflowSnapshot,
         claim: &ActiveTaskClaim<'_, B>,
+        cancel_token: CancellationToken,
     ) -> ExecutionOutcome {
         let task_id = available_task.task_id;
         let input = available_task.input.clone();
-        // Resolve the declared external task or Branch selector name, retaining
-        // the index fast path for ordinary tasks.
         let indexed_meta = ext_wf.task_index.get(&task_id);
         let task_name =
             Self::dispatch_task_name(&ext_wf.task_index, Some(&ext_wf.continuation), &task_id)
@@ -181,17 +242,18 @@ where
         {
             snapshot.set_task_deadline(task_id, timeout);
             snapshot.refresh_task_deadline();
-            // Deadline lives in-process for `run_with_heartbeat`; it
-            // is persisted on the next save_task_result (which holds
-            // a FOR UPDATE lock and so can't race with check_and_*).
-            // A bare save_snapshot here would clobber a
-            // check_and_cancel that landed between
-            // check_post_claim_guards and now, silently resurrecting
-            // a cancelled workflow into InProgress.
             snapshot.task_deadline.clone()
         } else {
             None
         };
+
+        let attempt = snapshot
+            .get_retry_state(&task_id)
+            .map_or(1, |rs| rs.attempts.saturating_add(1));
+        let max_attempts = ext_wf
+            .task_index
+            .retry_policy(&task_id)
+            .map_or(1, |p| p.max_retries.saturating_add(1));
 
         let task_ctx = TaskExecutionContext {
             workflow_id: Arc::clone(&ext_wf.workflow_id),
@@ -200,13 +262,21 @@ where
             metadata: ext_wf.task_index.build_task_metadata(&task_id),
             workflow_metadata_json: ext_wf.metadata_json.clone(),
         };
+        let task_meta = TaskExecutionMeta {
+            cancellation_token: Some(cancel_token.clone()),
+            attempt: Some(attempt),
+            max_attempts: Some(max_attempts),
+            fencing_token: Some(claim.fenced.generation),
+        };
 
-        let execution_future = with_task_context(task_ctx, executor(&task_name, input));
+        let execution_future =
+            with_task_context_and_meta(task_ctx, task_meta, executor(&task_name, input));
 
         let heartbeat_result = self
             .run_with_heartbeat(
                 claim,
                 deadline.as_ref(),
+                &cancel_token,
                 AssertUnwindSafe(execution_future).catch_unwind(),
             )
             .await;
@@ -214,7 +284,8 @@ where
         snapshot.clear_task_deadline();
 
         match heartbeat_result {
-            Err(timeout_err) => ExecutionOutcome::Timeout(timeout_err),
+            Err(HeartbeatAbort::Timeout(timeout_err)) => ExecutionOutcome::Timeout(timeout_err),
+            Err(HeartbeatAbort::LeaseLost(lease_err)) => ExecutionOutcome::LeaseLost(lease_err),
             Ok(Err(panic_payload)) => ExecutionOutcome::Panic(panic_payload),
             Ok(Ok(Err(e))) => ExecutionOutcome::TaskError(e.into()),
             Ok(Ok(Ok(output))) => ExecutionOutcome::Success(output),
@@ -227,6 +298,7 @@ where
         skip_all,
         fields(worker_id = %self.worker_id, instance_id = %available_task.instance_id, task_id = %available_task.task_id),
     )]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn settle_execution_result_ext(
         &self,
         outcome: ExecutionOutcome,
@@ -235,58 +307,138 @@ where
         available_task: &AvailableTask,
         snapshot: &mut WorkflowSnapshot,
         claim: ActiveTaskClaim<'_, B>,
+        cancel_token: &CancellationToken,
     ) -> Result<WorkflowStatus, crate::error::RuntimeError> {
         tracing::debug!("settling execution result");
         match outcome {
+            ExecutionOutcome::LeaseLost(err) => {
+                tracing::warn!(
+                    instance_id = %available_task.instance_id,
+                    task_id = %available_task.task_id,
+                    error = %err,
+                    "Lease lost during execution — discarding local result without releasing stolen claim"
+                );
+                Ok(WorkflowStatus::InProgress)
+            }
             ExecutionOutcome::Timeout(err) => {
-                if let Ok(Some(status)) = self
-                    .try_schedule_retry(task_index, available_task, snapshot, &err.to_string())
-                    .await
+                if let Some(status) = self
+                    .settle_cooperative_cancel_if_pending(cancel_token, available_task, &claim)
+                    .await?
                 {
                     claim.release_quietly().await;
                     return Ok(status);
+                }
+                match self
+                    .try_schedule_retry(
+                        task_index,
+                        available_task,
+                        snapshot,
+                        &err.to_string(),
+                        &claim,
+                    )
+                    .await
+                {
+                    Ok(Some(status)) => {
+                        claim.release_quietly().await;
+                        return Ok(status);
+                    }
+                    Err(ref e) if is_claim_lost_runtime_err(e) => {
+                        return Ok(WorkflowStatus::InProgress);
+                    }
+                    Ok(None) | Err(_) => {}
                 }
 
                 tracing::warn!(
                     instance_id = %available_task.instance_id,
                     task_id = %available_task.task_id,
                     error = %err,
-                    "Task timed out via heartbeat — marking workflow failed, shutting down"
+                    "Task timed out — marking workflow failed"
                 );
                 snapshot.mark_failed(err.to_string());
-                let _ = self.backend.save_snapshot(snapshot).await;
+                if let Err(BackendError::ClaimLost(_)) = self
+                    .backend
+                    .save_snapshot_fenced(snapshot, &claim.fenced)
+                    .await
+                {
+                    return Ok(WorkflowStatus::InProgress);
+                }
                 claim.release_quietly().await;
                 Err(err)
             }
             ExecutionOutcome::Panic(panic_payload) => {
                 let panic_msg = extract_panic_message(&panic_payload);
 
-                if let Ok(Some(status)) = self
-                    .try_schedule_retry(task_index, available_task, snapshot, &panic_msg)
-                    .await
+                if let Some(status) = self
+                    .settle_cooperative_cancel_if_pending(cancel_token, available_task, &claim)
+                    .await?
                 {
                     claim.release_quietly().await;
                     return Ok(status);
+                }
+
+                match self
+                    .try_schedule_retry(task_index, available_task, snapshot, &panic_msg, &claim)
+                    .await
+                {
+                    Ok(Some(status)) => {
+                        claim.release_quietly().await;
+                        return Ok(status);
+                    }
+                    Err(ref e) if is_claim_lost_runtime_err(e) => {
+                        return Ok(WorkflowStatus::InProgress);
+                    }
+                    Ok(None) | Err(_) => {}
                 }
 
                 tracing::error!(
                     instance_id = %available_task.instance_id,
                     task_id = %available_task.task_id,
                     panic = %panic_msg,
-                    "Task panicked - releasing claim"
+                    "Task panicked - marking workflow failed and releasing claim"
                 );
                 snapshot.mark_failed(panic_msg.clone());
-                self.backend.save_snapshot(snapshot).await?;
+                match self
+                    .backend
+                    .save_snapshot_fenced(snapshot, &claim.fenced)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(BackendError::ClaimLost(_)) => return Ok(WorkflowStatus::InProgress),
+                    Err(e) => {
+                        claim.release_quietly().await;
+                        return Err(e.into());
+                    }
+                }
                 claim.release_quietly().await;
                 Err(WorkflowError::TaskPanicked(panic_msg).into())
             }
             ExecutionOutcome::TaskError(e) => {
-                if let Ok(Some(status)) = self
-                    .try_schedule_retry(task_index, available_task, snapshot, &e.to_string())
-                    .await
+                if let Some(status) = self
+                    .settle_cooperative_cancel_if_pending(cancel_token, available_task, &claim)
+                    .await?
                 {
                     claim.release_quietly().await;
                     return Ok(status);
+                }
+
+                match self
+                    .try_schedule_retry(
+                        task_index,
+                        available_task,
+                        snapshot,
+                        &e.to_string(),
+                        &claim,
+                    )
+                    .await
+                {
+                    Ok(Some(status)) => {
+                        claim.release_quietly().await;
+                        return Ok(status);
+                    }
+                    Err(ref err) if is_claim_lost_runtime_err(err) => {
+                        return Ok(WorkflowStatus::InProgress);
+                    }
+                    Ok(None) | Err(_) => {}
                 }
 
                 tracing::error!(
@@ -296,30 +448,122 @@ where
                     "Task execution failed"
                 );
                 snapshot.mark_failed(e.to_string());
-                self.backend.save_snapshot(snapshot).await?;
+                match self
+                    .backend
+                    .save_snapshot_fenced(snapshot, &claim.fenced)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(BackendError::ClaimLost(_)) => return Ok(WorkflowStatus::InProgress),
+                    Err(save_err) => {
+                        claim.release_quietly().await;
+                        return Err(save_err.into());
+                    }
+                }
                 claim.release_quietly().await;
                 Err(e)
             }
             ExecutionOutcome::Success(output) => {
-                snapshot.clear_retry_state(&available_task.task_id);
-                self.commit_task_result(
-                    continuation,
-                    available_task,
-                    snapshot,
-                    output.clone(),
-                    claim,
-                )
-                .await?;
-                self.determine_post_task_status(continuation, available_task, snapshot, output)
+                self.finish_successful_task(continuation, available_task, snapshot, output, claim)
                     .await
             }
         }
     }
 
+    async fn settle_cooperative_cancel_if_pending(
+        &self,
+        cancel_token: &CancellationToken,
+        available_task: &AvailableTask,
+        _claim: &ActiveTaskClaim<'_, B>,
+    ) -> Result<Option<WorkflowStatus>, crate::error::RuntimeError> {
+        if !cancel_token.is_cancelled() {
+            return Ok(None);
+        }
+        if self
+            .backend
+            .check_and_cancel(&available_task.instance_id, Some(available_task.task_id))
+            .await?
+        {
+            tracing::info!(
+                instance_id = %available_task.instance_id,
+                task_id = %available_task.task_id,
+                "Workflow cancelled cooperatively via heartbeat cancellation token"
+            );
+            return Ok(Some(
+                self.load_cancelled_status(&available_task.instance_id)
+                    .await,
+            ));
+        }
+        Ok(None)
+    }
+
+    /// Hold the claim across `commit_task_result`, `resolve_loop_completions`,
+    /// and `determine_post_task_status` so no peer worker can steal or race
+    /// between intermediate saves and terminal completion.
+    async fn finish_successful_task(
+        &self,
+        continuation: &WorkflowContinuation,
+        available_task: &AvailableTask,
+        snapshot: &mut WorkflowSnapshot,
+        output: Bytes,
+        claim: ActiveTaskClaim<'_, B>,
+    ) -> Result<WorkflowStatus, crate::error::RuntimeError> {
+        snapshot.clear_retry_state(&available_task.task_id);
+        let commit_res = self
+            .commit_task_result(
+                continuation,
+                available_task,
+                snapshot,
+                output.clone(),
+                &claim,
+            )
+            .await;
+        if let Err(e) = commit_res {
+            if is_claim_lost_runtime_err(&e) {
+                tracing::warn!(
+                    instance_id = %available_task.instance_id,
+                    task_id = %available_task.task_id,
+                    error = %e,
+                    "Claim lost while committing task result"
+                );
+                return Ok(WorkflowStatus::InProgress);
+            }
+            claim.release_quietly().await;
+            return Err(e);
+        }
+
+        let loop_res = Self::resolve_loop_completions(
+            continuation,
+            snapshot,
+            self.backend.as_ref(),
+            &claim.fenced,
+        )
+        .await;
+        if let Err(e) = loop_res {
+            if is_claim_lost_runtime_err(&e) {
+                return Ok(WorkflowStatus::InProgress);
+            }
+            claim.release_quietly().await;
+            return Err(e);
+        }
+
+        let status_res = self
+            .determine_post_task_status(continuation, available_task, snapshot, output, &claim)
+            .await;
+        match status_res {
+            Ok(status) => {
+                claim.release().await?;
+                Ok(status)
+            }
+            Err(e) if is_claim_lost_runtime_err(&e) => Ok(WorkflowStatus::InProgress),
+            Err(e) => {
+                claim.release_quietly().await;
+                Err(e)
+            }
+        }
+    }
+
     /// Load cancellation status from a snapshot.
-    ///
-    /// Attempts to load the snapshot and extract cancellation details.
-    /// Returns `WorkflowStatus::Cancelled` with either the extracted details or defaults.
     pub(super) async fn load_cancelled_status(&self, instance_id: &str) -> WorkflowStatus {
         if let Ok(snapshot) = self.backend.load_snapshot(instance_id).await
             && let Some((reason, cancelled_by)) = snapshot.state.cancellation_details()
@@ -336,9 +580,6 @@ where
     }
 
     /// Load paused status from a snapshot.
-    ///
-    /// Attempts to load the snapshot and extract pause details.
-    /// Returns `WorkflowStatus::Paused` with either the extracted details or defaults.
     pub(super) async fn load_paused_status(&self, instance_id: &str) -> WorkflowStatus {
         if let Ok(snapshot) = self.backend.load_snapshot(instance_id).await
             && let Some((reason, paused_by)) = snapshot.state.pause_details()
@@ -353,15 +594,10 @@ where
 
     /// Execute a single task from an available task.
     ///
-    /// This claims the task, executes it, updates the snapshot, and releases the claim.
-    ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - The task cannot be claimed
-    /// - The workflow definition hash doesn't match
-    /// - Task execution fails
-    /// - Snapshot update fails
+    /// Returns an error if the task cannot be claimed, definition hash mismatches,
+    /// task execution fails, or snapshot update fails.
     #[tracing::instrument(
         name = "workflow",
         skip_all,
@@ -386,7 +622,6 @@ where
             + sealed::EncodeValue<Input>
             + 'static,
     {
-        // Link current span to the workflow's trace context (cross-worker propagation)
         #[cfg(feature = "otel")]
         if let Some(ref tp) = available_task.trace_parent {
             use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -394,9 +629,6 @@ where
             let _ = tracing::Span::current().set_parent(remote_ctx);
         }
 
-        // 1. Use the snapshot the dispatch SELECT already decoded.
-        // Lost-race workers drop the `Arc<WorkflowSnapshot>` cheaply —
-        // keep the deep clone strictly past the claim_task gate.
         let already_completed = Self::validate_task_preconditions(
             workflow.definition_hash(),
             workflow.task_index(),
@@ -408,13 +640,11 @@ where
             return Ok(WorkflowStatus::InProgress);
         };
 
-        // 3. Post-claim guards (cancel/pause)
         if let Some(status) = self.check_post_claim_guards(&available_task).await? {
             claim.release_quietly().await;
             return Ok(status);
         }
 
-        // Past the claim gate — now pay for the deep clone exactly once.
         let mut snapshot = (*available_task.snapshot).clone();
         if !already_completed
             && Self::park_dispatched_control(
@@ -423,7 +653,18 @@ where
                 &mut snapshot,
             )?
         {
-            self.backend.save_snapshot(&mut snapshot).await?;
+            match self
+                .backend
+                .save_snapshot_fenced(&mut snapshot, &claim.fenced)
+                .await
+            {
+                Ok(()) => {}
+                Err(BackendError::ClaimLost(_)) => return Ok(WorkflowStatus::InProgress),
+                Err(e) => {
+                    claim.release_quietly().await;
+                    return Err(e.into());
+                }
+            }
             self.drain_pending_signal(&available_task.instance_id, &mut snapshot)
                 .await?;
             claim.release().await?;
@@ -446,9 +687,15 @@ where
             "Executing task"
         );
 
-        // 4. Execute with deadline + heartbeat, then settle the result
+        let cancel_token = CancellationToken::new();
         let execution_result = self
-            .execute_with_deadline(workflow, &available_task, &mut snapshot, &claim)
+            .execute_with_deadline(
+                workflow,
+                &available_task,
+                &mut snapshot,
+                &claim,
+                cancel_token.clone(),
+            )
             .await;
 
         self.settle_execution_result(
@@ -457,21 +704,19 @@ where
             &available_task,
             &mut snapshot,
             claim,
+            &cancel_token,
         )
         .await
     }
 
     /// Run the task future with an optional deadline, returning the panic-wrapped result.
-    ///
-    /// Sets a deadline on the snapshot (if the task has a timeout), persists it,
-    /// then runs the future inside `run_with_heartbeat`. On heartbeat-level timeout
-    /// the task future is dropped and an `Err` is returned.
     async fn execute_with_deadline<C, Input, M>(
         &self,
         workflow: &Workflow<C, Input, M>,
         available_task: &AvailableTask,
         snapshot: &mut WorkflowSnapshot,
         claim: &ActiveTaskClaim<'_, B>,
+        cancel_token: CancellationToken,
     ) -> ExecutionOutcome
     where
         Input: Send + 'static,
@@ -485,31 +730,11 @@ where
         let continuation = workflow.continuation();
         let task_index = workflow.task_index();
         let task_id = available_task.task_id;
-        // If this task is the entry of a Fork's join, rebuild the
-        // `NamedBranchResults` envelope the join body deserialises into
-        // `BranchOutputs`. The PooledWorker dispatch path otherwise
-        // hands the join the LAST branch's output (whatever
-        // `get_last_task_output` saw), which fails to deserialise as
-        // soon as any branch result is read by id. The in-process
-        // runner builds this through `resolve_join`; for the worker
-        // path we have to do it explicitly because each task is its
-        // own dispatch and there is no in-memory `branch_results`.
         let input = match Self::find_fork_branches_for_join(continuation, &task_id) {
             Some(branches) => {
                 let build = || -> Result<Bytes, crate::error::RuntimeError> {
                     let mut results = Vec::with_capacity(branches.len());
                     for branch in branches {
-                        // The join envelope keys results by `branch.id()`
-                        // (the branch entry node) so user code can look
-                        // up `results["branch-a"]`, but the actual output
-                        // is stored under the branch's TERMINAL task —
-                        // for multi-step branches the entry task's
-                        // output is an intermediate value, not the
-                        // branch's "result". TaskId::from(branch.id())
-                        // works only for single-Task branches and either
-                        // returns the wrong bytes (entry task's output)
-                        // or surfaces a TaskNotFound that hides the real
-                        // problem.
                         let branch_name = branch.id().to_string();
                         let terminal_tid = glirulus_core::TaskId::from(branch.terminal_task_id());
                         let output = snapshot
@@ -526,29 +751,26 @@ where
             }
             None => available_task.input.clone(),
         };
-        // Resolve human-readable task name from the prebuilt index for the
-        // task context exposed to user code (no tree walk, no rehashing).
         let indexed_meta = task_index.get(&task_id);
         let task_name: Arc<str> =
             indexed_meta.map_or_else(|| Arc::from(task_id.to_hex()), |m| Arc::clone(m.name()));
 
-        // Set deadline if task has a timeout configured
         let deadline = if let Some(timeout) =
             indexed_meta.and_then(glirulus_core::TaskNodeMetadata::timeout)
         {
             snapshot.set_task_deadline(task_id, timeout);
             snapshot.refresh_task_deadline();
-            // Deadline lives in-process for `run_with_heartbeat`; it
-            // is persisted on the next save_task_result (which holds
-            // a FOR UPDATE lock and so can't race with check_and_*).
-            // A bare save_snapshot here would clobber a
-            // check_and_cancel that landed between
-            // check_post_claim_guards and now, silently resurrecting
-            // a cancelled workflow into InProgress.
             snapshot.task_deadline.clone()
         } else {
             None
         };
+
+        let attempt = snapshot
+            .get_retry_state(&task_id)
+            .map_or(1, |rs| rs.attempts.saturating_add(1));
+        let max_attempts = task_index
+            .retry_policy(&task_id)
+            .map_or(1, |p| p.max_retries.saturating_add(1));
 
         let task_ctx = TaskExecutionContext {
             workflow_id: Arc::from(workflow.context().workflow_id()),
@@ -557,8 +779,14 @@ where
             metadata: task_index.build_task_metadata(&task_id),
             workflow_metadata_json: workflow.context().metadata_json.clone(),
         };
+        let task_meta = TaskExecutionMeta {
+            cancellation_token: Some(cancel_token.clone()),
+            attempt: Some(attempt),
+            max_attempts: Some(max_attempts),
+            fencing_token: Some(claim.fenced.generation),
+        };
 
-        let execution_future = with_task_context(task_ctx, async move {
+        let execution_future = with_task_context_and_meta(task_ctx, task_meta, async move {
             Self::execute_task_by_id(continuation, &task_name, input).await
         });
 
@@ -566,6 +794,7 @@ where
             .run_with_heartbeat(
                 claim,
                 deadline.as_ref(),
+                &cancel_token,
                 AssertUnwindSafe(execution_future).catch_unwind(),
             )
             .await;
@@ -573,25 +802,22 @@ where
         snapshot.clear_task_deadline();
 
         match heartbeat_result {
-            Err(timeout_err) => ExecutionOutcome::Timeout(timeout_err),
+            Err(HeartbeatAbort::Timeout(timeout_err)) => ExecutionOutcome::Timeout(timeout_err),
+            Err(HeartbeatAbort::LeaseLost(lease_err)) => ExecutionOutcome::LeaseLost(lease_err),
             Ok(Err(panic_payload)) => ExecutionOutcome::Panic(panic_payload),
             Ok(Ok(Err(e))) => ExecutionOutcome::TaskError(e),
             Ok(Ok(Ok(output))) => ExecutionOutcome::Success(output),
         }
     }
 
-    /// Try to schedule a retry for a failed task.
-    ///
-    /// Looks up the retry policy in the task index. If retries are available,
-    /// records the retry state on the snapshot, clears the deadline, saves the
-    /// snapshot, releases the claim, and returns `Ok(Some(InProgress))`.
-    /// Otherwise returns `Ok(None)` (caller falls through to existing error handling).
+    /// Try to schedule a retry for a failed task using a fenced snapshot save.
     async fn try_schedule_retry(
         &self,
         task_index: &glirulus_core::TaskIndex,
         available_task: &AvailableTask,
         snapshot: &mut WorkflowSnapshot,
         error_msg: &str,
+        claim: &ActiveTaskClaim<'_, B>,
     ) -> Result<Option<WorkflowStatus>, crate::error::RuntimeError> {
         let Some(policy) = task_index.retry_policy(&available_task.task_id) else {
             return Ok(None);
@@ -608,7 +834,9 @@ where
             Some(&self.worker_id),
         );
         snapshot.clear_task_deadline();
-        let _ = self.backend.save_snapshot(snapshot).await;
+        self.backend
+            .save_snapshot_fenced(snapshot, &claim.fenced)
+            .await?;
 
         tracing::info!(
             instance_id = %available_task.instance_id,
@@ -622,12 +850,13 @@ where
         Ok(Some(WorkflowStatus::InProgress))
     }
 
-    /// Settle the outcome of task execution: persist results or errors, release claim.
+    /// Settle the outcome of task execution: persist results or terminal failures, release claim.
     #[tracing::instrument(
         name = "settle_result",
         skip_all,
         fields(worker_id = %self.worker_id, instance_id = %available_task.instance_id, task_id = %available_task.task_id),
     )]
+    #[allow(clippy::too_many_lines)]
     async fn settle_execution_result<C, Input, M>(
         &self,
         outcome: ExecutionOutcome,
@@ -635,6 +864,7 @@ where
         available_task: &AvailableTask,
         snapshot: &mut WorkflowSnapshot,
         claim: ActiveTaskClaim<'_, B>,
+        cancel_token: &CancellationToken,
     ) -> Result<WorkflowStatus, crate::error::RuntimeError>
     where
         Input: Send + 'static,
@@ -647,113 +877,185 @@ where
     {
         tracing::debug!("settling execution result");
         match outcome {
+            ExecutionOutcome::LeaseLost(err) => {
+                tracing::warn!(
+                    instance_id = %available_task.instance_id,
+                    task_id = %available_task.task_id,
+                    error = %err,
+                    "Lease lost during execution — discarding local result without releasing stolen claim"
+                );
+                Ok(WorkflowStatus::InProgress)
+            }
             ExecutionOutcome::Timeout(err) => {
-                if let Ok(Some(status)) = self
+                if let Some(status) = self
+                    .settle_cooperative_cancel_if_pending(cancel_token, available_task, &claim)
+                    .await?
+                {
+                    claim.release_quietly().await;
+                    return Ok(status);
+                }
+                match self
                     .try_schedule_retry(
                         workflow.task_index(),
                         available_task,
                         snapshot,
                         &err.to_string(),
+                        &claim,
                     )
                     .await
                 {
-                    claim.release_quietly().await;
-                    return Ok(status);
+                    Ok(Some(status)) => {
+                        claim.release_quietly().await;
+                        return Ok(status);
+                    }
+                    Err(ref e) if is_claim_lost_runtime_err(e) => {
+                        return Ok(WorkflowStatus::InProgress);
+                    }
+                    Ok(None) | Err(_) => {}
                 }
 
                 tracing::warn!(
                     instance_id = %available_task.instance_id,
                     task_id = %available_task.task_id,
                     error = %err,
-                    "Task timed out via heartbeat — marking workflow failed, shutting down"
+                    "Task timed out — marking workflow failed"
                 );
                 snapshot.mark_failed(err.to_string());
-                let _ = self.backend.save_snapshot(snapshot).await;
+                if let Err(BackendError::ClaimLost(_)) = self
+                    .backend
+                    .save_snapshot_fenced(snapshot, &claim.fenced)
+                    .await
+                {
+                    return Ok(WorkflowStatus::InProgress);
+                }
                 claim.release_quietly().await;
                 Err(err)
             }
             ExecutionOutcome::Panic(panic_payload) => {
                 let panic_msg = extract_panic_message(&panic_payload);
 
-                if let Ok(Some(status)) = self
-                    .try_schedule_retry(workflow.task_index(), available_task, snapshot, &panic_msg)
-                    .await
+                if let Some(status) = self
+                    .settle_cooperative_cancel_if_pending(cancel_token, available_task, &claim)
+                    .await?
                 {
                     claim.release_quietly().await;
                     return Ok(status);
+                }
+
+                match self
+                    .try_schedule_retry(
+                        workflow.task_index(),
+                        available_task,
+                        snapshot,
+                        &panic_msg,
+                        &claim,
+                    )
+                    .await
+                {
+                    Ok(Some(status)) => {
+                        claim.release_quietly().await;
+                        return Ok(status);
+                    }
+                    Err(ref e) if is_claim_lost_runtime_err(e) => {
+                        return Ok(WorkflowStatus::InProgress);
+                    }
+                    Ok(None) | Err(_) => {}
                 }
 
                 tracing::error!(
                     instance_id = %available_task.instance_id,
                     task_id = %available_task.task_id,
                     panic = %panic_msg,
-                    "Task panicked - releasing claim"
+                    "Task panicked - marking workflow failed and releasing claim"
                 );
+                snapshot.mark_failed(panic_msg.clone());
+                match self
+                    .backend
+                    .save_snapshot_fenced(snapshot, &claim.fenced)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(BackendError::ClaimLost(_)) => return Ok(WorkflowStatus::InProgress),
+                    Err(save_err) => {
+                        claim.release_quietly().await;
+                        return Err(save_err.into());
+                    }
+                }
                 claim.release_quietly().await;
                 Err(WorkflowError::TaskPanicked(panic_msg).into())
             }
             ExecutionOutcome::TaskError(e) => {
-                if let Ok(Some(status)) = self
+                if let Some(status) = self
+                    .settle_cooperative_cancel_if_pending(cancel_token, available_task, &claim)
+                    .await?
+                {
+                    claim.release_quietly().await;
+                    return Ok(status);
+                }
+
+                match self
                     .try_schedule_retry(
                         workflow.task_index(),
                         available_task,
                         snapshot,
                         &e.to_string(),
+                        &claim,
                     )
                     .await
                 {
-                    claim.release_quietly().await;
-                    return Ok(status);
+                    Ok(Some(status)) => {
+                        claim.release_quietly().await;
+                        return Ok(status);
+                    }
+                    Err(ref err) if is_claim_lost_runtime_err(err) => {
+                        return Ok(WorkflowStatus::InProgress);
+                    }
+                    Ok(None) | Err(_) => {}
                 }
 
                 tracing::error!(
                     instance_id = %available_task.instance_id,
                     task_id = %available_task.task_id,
                     error = %e,
-                    "Task execution failed"
+                    "Task execution failed - marking workflow failed"
                 );
+                snapshot.mark_failed(e.to_string());
+                match self
+                    .backend
+                    .save_snapshot_fenced(snapshot, &claim.fenced)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(BackendError::ClaimLost(_)) => return Ok(WorkflowStatus::InProgress),
+                    Err(save_err) => {
+                        claim.release_quietly().await;
+                        return Err(save_err.into());
+                    }
+                }
                 claim.release_quietly().await;
                 Err(e)
             }
             ExecutionOutcome::Success(output) => {
-                snapshot.clear_retry_state(&available_task.task_id);
-                self.commit_task_result(
-                    workflow.continuation(),
-                    available_task,
-                    snapshot,
-                    output.clone(),
-                    claim,
-                )
-                .await?;
-                // After saving the body task result, resolve any parent loop
-                // nodes so that is_workflow_complete() can detect loop completion.
-                Self::resolve_loop_completions(
-                    workflow.continuation(),
-                    snapshot,
-                    self.backend.as_ref(),
-                )
-                .await?;
-                self.determine_post_task_status(
+                self.finish_successful_task(
                     workflow.continuation(),
                     available_task,
                     snapshot,
                     output,
+                    claim,
                 )
                 .await
             }
         }
     }
 
-    /// Acquire a claim on the task, returning an `ActiveTaskClaim`.
-    ///
-    /// Returns `None` if already claimed by another worker.
+    /// Acquire a fenced claim on the task, returning an `ActiveTaskClaim`.
     async fn claim_task(
         &self,
         available_task: &AvailableTask,
     ) -> Result<Option<ActiveTaskClaim<'_, B>>, crate::error::RuntimeError> {
-        let claim = self
+        let fenced = self
             .backend
-            .claim_task(
+            .claim_task_fenced(
                 &available_task.instance_id,
                 &available_task.task_id,
                 &self.worker_id,
@@ -762,17 +1064,16 @@ where
             )
             .await?;
 
-        if claim.is_some() {
+        if let Some(fenced) = fenced {
             tracing::debug!(
                 instance_id = %available_task.instance_id,
                 task_id = %available_task.task_id,
+                generation = fenced.generation,
                 "Claim successful"
             );
             Ok(Some(ActiveTaskClaim {
                 backend: &self.backend,
-                instance_id: Arc::clone(&available_task.instance_id),
-                task_id: available_task.task_id,
-                worker_id: self.worker_id.clone(),
+                fenced,
             }))
         } else {
             tracing::debug!(
@@ -785,10 +1086,6 @@ where
     }
 
     /// Check cancel/pause guards after claiming.
-    ///
-    /// Returns `Some(status)` if the workflow is cancelled or paused
-    /// (caller should release claim and return status).
-    /// Returns `None` if execution should proceed.
     async fn check_post_claim_guards(
         &self,
         available_task: &AvailableTask,
@@ -827,79 +1124,156 @@ where
         Ok(None)
     }
 
-    /// Execute a future while periodically extending the task claim.
-    ///
-    /// If a `deadline` is provided, the heartbeat tick also checks whether the
-    /// deadline has expired. If it has, the task future is dropped (active
-    /// cancellation) and a `TaskTimedOut` error is returned.
+    /// Execute a future with:
+    /// 1. An independent `sleep_until(deadline)` arm so task timeouts fire on time
+    ///    regardless of `claim_ttl` (including when `claim_ttl = None`).
+    /// 2. Periodic lease heartbeats at `(ttl / 4).min(15s)` that immediately abort
+    ///    the task on `BackendError::ClaimLost` (or 3 consecutive extension errors).
+    /// 3. Heartbeat cancel-signal probes that trigger `cancel_token` for cooperative
+    ///    cancellation of long-running tasks.
     #[tracing::instrument(
         name = "task",
         skip_all,
-        fields(worker_id = %self.worker_id, instance_id = %claim.instance_id, task_id = %claim.task_id),
+        fields(worker_id = %self.worker_id, instance_id = %claim.instance_id(), task_id = %claim.task_id()),
     )]
+    #[allow(clippy::too_many_lines)]
     async fn run_with_heartbeat<F, T>(
         &self,
         claim: &ActiveTaskClaim<'_, B>,
         deadline: Option<&TaskDeadline>,
+        cancel_token: &CancellationToken,
         future: F,
-    ) -> Result<T, crate::error::RuntimeError>
+    ) -> Result<T, HeartbeatAbort>
     where
         F: std::future::Future<Output = T>,
     {
         tracing::debug!("running task with heartbeat");
-        let Some(ttl) = self.claim_ttl else {
-            return Ok(future.await);
-        };
-        let Some(chrono_ttl) = chrono::Duration::from_std(ttl).ok() else {
-            return Ok(future.await);
-        };
+        let chrono_ttl = self
+            .claim_ttl
+            .and_then(|d| chrono::Duration::from_std(d).ok());
 
-        let interval_duration = ttl / 2;
-        let mut heartbeat_timer = time::interval(interval_duration);
-        heartbeat_timer.tick().await; // skip first immediate tick
+        let mut heartbeat_timer = self
+            .claim_ttl
+            .map(|ttl| time::interval(heartbeat_interval(ttl)));
+        if let Some(timer) = heartbeat_timer.as_mut() {
+            timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+            timer.tick().await; // skip immediate tick
+        }
+
+        let deadline_sleep = deadline.map(|dl| {
+            let remaining = (dl.deadline - chrono::Utc::now())
+                .to_std()
+                .unwrap_or(Duration::ZERO);
+            time::sleep_until(time::Instant::now() + remaining)
+        });
+
+        let mut consecutive_extend_failures: u32 = 0;
 
         tokio::pin!(future);
+        tokio::pin!(deadline_sleep);
 
         loop {
             tokio::select! {
+                biased;
+
                 result = &mut future => break Ok(result),
-                _ = heartbeat_timer.tick() => {
-                    // Check deadline during heartbeat
-                    if let Some(dl) = deadline
-                        && chrono::Utc::now() >= dl.deadline
-                    {
+
+                () = async {
+                    if let Some(sleep) = deadline_sleep.as_mut().as_pin_mut() {
+                        sleep.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    cancel_token.cancel();
+                    if let Some(dl) = deadline {
                         tracing::warn!(
-                            instance_id = %claim.instance_id,
+                            instance_id = %claim.instance_id(),
                             task_id = %dl.task_id,
-                            "Task deadline expired during heartbeat, cancelling"
+                            "Task deadline expired, cancelling"
                         );
-                        return Err(WorkflowError::TaskTimedOut {
-                            task_id: dl.task_id,
-                            timeout: std::time::Duration::from_millis(dl.timeout_ms),
+                        return Err(HeartbeatAbort::Timeout(
+                            WorkflowError::TaskTimedOut {
+                                task_id: dl.task_id,
+                                timeout: Duration::from_millis(dl.timeout_ms),
+                            }
+                            .into(),
+                        ));
+                    }
+                }
+
+                () = async {
+                    if let Some(timer) = heartbeat_timer.as_mut() {
+                        timer.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some(ttl) = chrono_ttl {
+                        tracing::trace!(
+                            instance_id = %claim.instance_id(),
+                            task_id = %claim.task_id(),
+                            "Extending task claim via heartbeat"
+                        );
+                        match self
+                            .backend
+                            .extend_task_claim(
+                                claim.instance_id(),
+                                &claim.task_id(),
+                                claim.worker_id(),
+                                ttl,
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                consecutive_extend_failures = 0;
+                            }
+                            Err(e @ BackendError::ClaimLost(_)) => {
+                                cancel_token.cancel();
+                                tracing::warn!(
+                                    instance_id = %claim.instance_id(),
+                                    task_id = %claim.task_id(),
+                                    error = %e,
+                                    "Task claim lost during heartbeat, aborting task"
+                                );
+                                return Err(HeartbeatAbort::LeaseLost(e));
+                            }
+                            Err(e) => {
+                                consecutive_extend_failures =
+                                    consecutive_extend_failures.saturating_add(1);
+                                tracing::warn!(
+                                    instance_id = %claim.instance_id(),
+                                    task_id = %claim.task_id(),
+                                    consecutive_failures = consecutive_extend_failures,
+                                    error = %e,
+                                    "Failed to extend task claim"
+                                );
+                                if consecutive_extend_failures >= MAX_CONSECUTIVE_EXTEND_FAILURES {
+                                    cancel_token.cancel();
+                                    return Err(HeartbeatAbort::LeaseLost(BackendError::ClaimLost(
+                                        format!(
+                                            "heartbeat extension failed {consecutive_extend_failures} consecutive times: {e}"
+                                        ),
+                                    )));
+                                }
+                            }
                         }
-                        .into());
                     }
 
-                    tracing::trace!(
-                        instance_id = %claim.instance_id,
-                        task_id = %claim.task_id,
-                        "Extending task claim via heartbeat"
-                    );
-                    if let Err(e) = self.backend
-                        .extend_task_claim(
-                            &claim.instance_id,
-                            &claim.task_id,
-                            &claim.worker_id,
-                            chrono_ttl,
-                        )
-                        .await
+                    // Probe pending cancel signal so long-running tasks observing
+                    // `current_cancellation_token()` can exit cooperatively.
+                    if !cancel_token.is_cancelled()
+                        && let Ok(Some(_)) = self
+                            .backend
+                            .get_signal(claim.instance_id(), SignalKind::Cancel)
+                            .await
                     {
-                        tracing::warn!(
-                            instance_id = %claim.instance_id,
-                            task_id = %claim.task_id,
-                            error = %e,
-                            "Failed to extend task claim"
+                        tracing::info!(
+                            instance_id = %claim.instance_id(),
+                            task_id = %claim.task_id(),
+                            "Cancel signal detected on heartbeat — triggering task cancellation token"
                         );
+                        cancel_token.cancel();
                     }
                 }
             }
@@ -919,28 +1293,18 @@ where
             .get_task_result(&available_task.task_id)
             .map(|result| result.output.clone())
             .ok_or_else(|| WorkflowError::TaskNotFound(available_task.task_id.to_hex()))?;
-        snapshot.clear_retry_state(&available_task.task_id);
-        self.commit_task_result(
-            continuation,
-            available_task,
-            snapshot,
-            output.clone(),
-            claim,
-        )
-        .await?;
-        Self::resolve_loop_completions(continuation, snapshot, self.backend.as_ref()).await?;
-        self.determine_post_task_status(continuation, available_task, snapshot, output)
+        self.finish_successful_task(continuation, available_task, snapshot, output, claim)
             .await
     }
 
-    /// Persist task result and release the claim.
+    /// Persist task result while keeping `claim` held by the caller.
     async fn commit_task_result(
         &self,
         continuation: &WorkflowContinuation,
         available_task: &AvailableTask,
         snapshot: &mut WorkflowSnapshot,
         output: Bytes,
-        claim: ActiveTaskClaim<'_, B>,
+        claim: &ActiveTaskClaim<'_, B>,
     ) -> Result<(), crate::error::RuntimeError> {
         snapshot.mark_task_completed(available_task.task_id, output);
         tracing::debug!(
@@ -954,31 +1318,17 @@ where
         {
             snapshot.trace_parent = crate::trace_context::current_trace_parent();
         }
-        self.backend.save_snapshot(snapshot).await?;
-
-        // If we just entered AtSignal, drain any event that was
-        // buffered while the snapshot was still at AtTask. The
-        // race: send_event takes the lock during this worker's task
-        // body (status='InProgress', position=AtTask), sees no
-        // AtSignal to resume, INSERTs into sayiir_workflow_events,
-        // and commits. Then this save_snapshot advances to AtSignal,
-        // but PooledWorker has no AwaitSignal poll loop, so the
-        // workflow would sit forever with a matching event sitting
-        // unconsumed in the buffer. Closing the race here keeps the
-        // signal-driven dispatch path single-source (send_event is
-        // still primary; this is the worker's belt-and-suspenders).
-        self.drain_pending_signal(&available_task.instance_id, snapshot)
+        self.backend
+            .save_snapshot_fenced(snapshot, &claim.fenced)
             .await?;
 
-        claim.release().await?;
+        self.drain_pending_signal(&available_task.instance_id, snapshot)
+            .await?;
         Ok(())
     }
 
-    /// If `snapshot` is parked at `AtSignal { signal_name }` and a
-    /// matching event sits buffered in `sayiir_workflow_events`,
-    /// consume it and advance the snapshot to its next position. Loops
-    /// in case advancement lands on another `AtSignal` whose buffered
-    /// event is also already waiting.
+    /// If `snapshot` is at `AtSignal`, consume any buffered event that arrived
+    /// before this save committed and advance the snapshot to the next position.
     async fn drain_pending_signal(
         &self,
         instance_id: &Arc<str>,
@@ -1029,17 +1379,15 @@ where
         }
     }
 
-    /// Determine workflow status after a task completes.
-    ///
-    /// Checks cancel/pause guards and workflow completion.
+    /// Determine workflow status after a task completes (claim still held).
     async fn determine_post_task_status(
         &self,
         continuation: &WorkflowContinuation,
         available_task: &AvailableTask,
         snapshot: &mut WorkflowSnapshot,
         output: Bytes,
+        claim: &ActiveTaskClaim<'_, B>,
     ) -> Result<WorkflowStatus, crate::error::RuntimeError> {
-        // Check for cancellation after task completion
         if self
             .backend
             .check_and_cancel(&available_task.instance_id, None)
@@ -1055,7 +1403,6 @@ where
                 .await);
         }
 
-        // Check for pause after task completion
         if self
             .backend
             .check_and_pause(&available_task.instance_id)
@@ -1076,7 +1423,9 @@ where
                 "Workflow complete"
             );
             snapshot.mark_completed(output);
-            self.backend.save_snapshot(snapshot).await?;
+            self.backend
+                .save_snapshot_fenced(snapshot, &claim.fenced)
+                .await?;
             Ok(WorkflowStatus::Completed)
         } else {
             tracing::debug!(
